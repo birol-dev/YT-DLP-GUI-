@@ -37,7 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A cover image stored before the video is no longer compressed instead of it.
   - Reopening Compare quickly no longer shows the previous pair.
 - **Settings**: a picked cookies.txt is saved, a damaged settings file is kept as `settings.json.damaged` instead of being overwritten, and saving no longer starts yt-dlp twice each time.
-- **Setup and updates**: FFmpeg can be updated while it is encoding (the update used to be skipped but reported as done), a download that drops halfway reports an error instead of waiting forever, Windows user names with an apostrophe work, and no update check runs when automatic updates are off.
+- **Setup and updates**: FFmpeg can be updated while it is encoding (the update used to be skipped but reported as done), a download that drops halfway reports an error instead of waiting forever, Windows user names with an apostrophe and a start from PowerShell 7 work, and no update check runs when automatic updates are off.
 - GIFs are no longer wider than the source, a time field with invalid text counts as 0, and a damaged Recents list no longer stops the app from starting.
 - Website: correct the "H.264 up to 4K" claim (YouTube has H.264 up to 1080p) and complete the privacy page.
 

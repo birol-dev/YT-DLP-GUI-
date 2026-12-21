@@ -283,17 +283,27 @@ describe('FFmpeg updates', () => {
     fs.copyFileSync(process.execPath, ctx.localFfmpeg); // any real program will do
     const busy = realSpawn(ctx.localFfmpeg, ['-e', 'setTimeout(() => {}, 20000)'], { stdio: 'ignore' });
     await new Promise((resolve) => busy.once('spawn', resolve));
+    // Started from PowerShell 7, the app inherits module folders whose Expand-Archive does not work in
+    // Windows PowerShell. This stand-in fails the same way.
+    const brokenModules = path.join(tmpRoot, 'modules');
+    const archiveModule = path.join(brokenModules, 'Microsoft.PowerShell.Archive');
+    fs.mkdirSync(archiveModule, { recursive: true });
+    fs.writeFileSync(path.join(archiveModule, 'Microsoft.PowerShell.Archive.psm1'), "function Expand-Archive { throw 'wrong PowerShell edition' }\nExport-ModuleMember -Function Expand-Archive\n");
+    const realModulePath = process.env.PSModulePath;
     try {
       const payload = path.join(tmpRoot, 'payload', 'ffmpeg.exe');
       const zip = path.join(tmpRoot, 'update.zip');
       fs.mkdirSync(path.dirname(payload));
       fs.writeFileSync(payload, Buffer.alloc(1100000, 'new build '));
       childProcess.execFileSync('powershell.exe', ['-NoProfile', '-Command', `Compress-Archive -LiteralPath '${payload}' -DestinationPath '${zip}'`]);
+      process.env.PSModulePath = brokenModules;
       await ctx.installFfmpegArchive(zip);
       assert.strictEqual(fs.readFileSync(ctx.localFfmpeg).subarray(0, 9).toString(), 'new build');
       assert.strictEqual(busy.exitCode, null, 'the running job goes on');
       assert.ok(!fs.existsSync(zip));
     } finally {
+      if (realModulePath === undefined) delete process.env.PSModulePath;
+      else process.env.PSModulePath = realModulePath;
       busy.kill();
       await new Promise((resolve) => busy.once('exit', resolve));
       fs.rmSync(ctx.localFfmpeg, { force: true });

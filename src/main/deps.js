@@ -235,8 +235,11 @@ function extractZip(archivePath, destDir) {
     command = 'unzip';
     args = ['-o', archivePath, '-d', destDir];
   }
+  // Started from PowerShell 7, the app inherits a PSModulePath whose Expand-Archive does not run in
+  // Windows PowerShell. Without the variable powershell.exe finds its own modules.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== 'psmodulepath'));
   return new Promise((resolve, reject) => {
-    execFile(command, args, { windowsHide: true }, (error) => {
+    execFile(command, args, { windowsHide: true, env }, (error) => {
       if (error) reject(error);
       else resolve();
     });
