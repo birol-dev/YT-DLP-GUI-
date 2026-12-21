@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Internal
+- Move the GitHub Actions workflow to the v7 actions, which run on Node.js 24.
+
 ## [1.12.0] - 2026-12-21
 
 ### Added
