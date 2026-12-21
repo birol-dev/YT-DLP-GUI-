@@ -397,6 +397,13 @@ function resolveEncoder(options, capabilities, warnings) {
 // Container compatibility and audio copy fallback (spec 3.1)
 // ---------------------------------------------------------------------------------------------
 
+// The audio track a job maps: the picked one, else the first.
+function selectedAudioTrack(options, probe) {
+  const tracks = probe && Array.isArray(probe.audioTracks) ? probe.audioTracks : [];
+  const index = options.audio.trackIndex;
+  return tracks[index !== null && index !== undefined ? index : 0] || null;
+}
+
 function applyContainerCompatibility(options, probe, notes) {
   if (options.container === 'mov' && (options.codec === 'av1' || options.codec === 'vp9')) {
     const next = options.codec === 'av1' ? 'mp4' : 'mkv';
@@ -420,8 +427,7 @@ function applyContainerCompatibility(options, probe, notes) {
       notes.push(`${CODEC_LABELS[options.codec] || options.codec} cannot live in WebM; switched to VP9.`);
       options.codec = 'vp9';
     }
-    const tracks = probe && Array.isArray(probe.audioTracks) ? probe.audioTracks : [];
-    const sourceTrack = tracks[audio.trackIndex !== null && audio.trackIndex !== undefined ? audio.trackIndex : 0];
+    const sourceTrack = selectedAudioTrack(options, probe);
     const sourceIsOpus = !!(sourceTrack && String(sourceTrack.codec).toLowerCase() === 'opus');
     if (audio.mode === 'copy' && sourceIsOpus) {
       // Already Opus: copy it as-is.
@@ -441,7 +447,7 @@ function applyContainerCompatibility(options, probe, notes) {
       audio.codec = 'aac';
     }
     if (audio.mode === 'copy') {
-      const source = String(((probe && probe.audioTracks && probe.audioTracks[0]) || {}).codec || '').toLowerCase();
+      const source = String((selectedAudioTrack(options, probe) || {}).codec || '').toLowerCase();
       if (source && !['aac', 'mp3', 'alac', 'ac3', 'eac3'].includes(source)) {
         notes.push(`The original audio (${source}) does not fit ${container.toUpperCase()}; the audio is re-encoded.`);
         audio.mode = 'encode';
@@ -503,10 +509,12 @@ function applyRemuxRules(options, warnings) {
   options.speedFactor = 1;
   options.maxFps = null;
   options.maxHeight = null;
-  options.subtitles = { burn: { kind: 'none', trackIndex: null, filePath: null }, keepSoft: options.subtitles.keepSoft };
-  // Convert only copies the audio as-is (the Audio section is disabled in this mode); the container
-  // rules may still force a plain re-encode. Hidden audio filters never apply here.
+  // Convert only keeps every track. The Audio and Subtitles sections are disabled in this mode, so
+  // whatever they were left at never applies; the container rules may still force a re-encode.
+  options.subtitles = { burn: { kind: 'none', trackIndex: null, filePath: null }, keepSoft: true };
   options.audio.mode = 'copy';
+  options.audio.trackIndex = null;
+  options.audio.bitrateKbps = 192;
   options.audio.normalize = false;
   options.audio.volumeDb = 0;
   options.audio.channels = 'source';
@@ -523,7 +531,7 @@ const REMUX_VIDEO_SUPPORT = {
 };
 const REMUX_AUDIO_SUPPORT = {
   mp4: ['aac', 'mp3', 'ac3', 'eac3', 'alac', 'mp2', 'opus', 'pcm_s16le'],
-  mov: ['aac', 'mp3', 'ac3', 'eac3', 'alac', 'mp2', 'pcm_s16le'],
+  mov: ['aac', 'mp3', 'ac3', 'eac3', 'alac', 'mp2', 'pcm_s16le', 'pcm_s16be', 'pcm_s24le', 'pcm_s24be', 'pcm_s32le', 'pcm_f32le'],
   webm: ['opus', 'vorbis'],
   mkv: null
 };
@@ -541,17 +549,68 @@ function applyRemuxContainerRules(options, probe, notes, warnings) {
     options.container = 'mkv';
   }
   const audio = options.audio;
-  if (audio.mode !== 'none') {
-    const audioSupported = REMUX_AUDIO_SUPPORT[options.container];
-    const source = String(((probe && probe.audioTracks && probe.audioTracks[0]) || {}).codec || '').toLowerCase();
-    if (source && audioSupported && !audioSupported.includes(source)) {
-      notes.push(`The original ${source} audio does not fit ${options.container.toUpperCase()}, so the audio is re-encoded.`);
-      audio.mode = 'encode';
+  const audioSupported = REMUX_AUDIO_SUPPORT[options.container];
+  if (audio.mode !== 'none' && audioSupported) {
+    const tracks = probe && Array.isArray(probe.audioTracks) ? probe.audioTracks : [];
+    const misfits = tracks.filter((t) => t && t.codec && !audioSupported.includes(String(t.codec).toLowerCase()));
+    if (misfits.length > 0) {
+      const names = [...new Set(misfits.map((t) => String(t.codec).toLowerCase()))].join(', ');
+      const what = tracks.length === misfits.length ? 'the audio is' : misfits.length === 1 ? 'that track is' : 'those tracks are';
+      notes.push(`The original ${names} audio does not fit ${options.container.toUpperCase()}, so ${what} re-encoded.`);
       audio.codec = options.container === 'webm' ? 'opus' : 'aac';
+      if (misfits.some((t) => t.channels > 2)) audio.bitrateKbps = 384;
+      // Tracks that already fit stay untouched next to the re-encoded ones.
+      if (misfits.length === tracks.length) audio.mode = 'encode';
+      else audio.encodeTracks = misfits.map((t) => t.index);
     }
+  }
+  const subtitles = probe && Array.isArray(probe.subtitleTracks) ? probe.subtitleTracks : [];
+  const dropped = subtitles.length - (softSubtitlePlan(options, probe) || subtitles).length;
+  if (dropped > 0) {
+    notes.push(`${options.container.toUpperCase()} cannot store ${dropped === 1 ? 'one of the subtitle tracks' : `${dropped} of the subtitle tracks`}, so ${dropped === 1 ? 'it is' : 'they are'} left out.`);
   }
   return options;
 }
+
+// Subtitle codecs Matroska stores as they are. Other text formats are written as SRT.
+const MKV_COPY_SUBTITLES = ['subrip', 'ass', 'ssa', 'webvtt', 'hdmv_pgs_subtitle', 'hdmv_text_subtitle', 'dvd_subtitle', 'dvb_subtitle'];
+
+/**
+ * The soft subtitle tracks the container can hold and how each one is written.
+ * @returns {{ index: number, codec: string }[] | null} null when the tracks are not known yet
+ */
+function softSubtitlePlan(options, probe) {
+  if (!options.subtitles.keepSoft || options.container === 'webm') return [];
+  const tracks = probe && Array.isArray(probe.subtitleTracks) ? probe.subtitleTracks : null;
+  if (!tracks) return null;
+  const plan = [];
+  for (const t of tracks) {
+    if (!t) continue;
+    if (options.container !== 'mkv') {
+      if (t.text) plan.push({ index: t.index, codec: 'mov_text' });
+    } else if (MKV_COPY_SUBTITLES.includes(t.codec)) {
+      plan.push({ index: t.index, codec: 'copy' });
+    } else if (t.text) {
+      plan.push({ index: t.index, codec: 'srt' });
+    }
+  }
+  return plan;
+}
+
+// libopus takes at most 256 kbps per channel, so a mono track cannot use the top of the range.
+function applyOpusBitrateLimit(options, probe, notes) {
+  const audio = options.audio;
+  if (audio.mode !== 'encode' || audio.codec !== 'opus' || !(audio.bitrateKbps > 256)) return;
+  const track = selectedAudioTrack(options, probe);
+  const channels = audio.channels === 'source' ? (track && track.channels) || 1 : audio.channels;
+  if (channels > 1) return;
+  audio.bitrateKbps = 256;
+  notes.push('Opus allows at most 256 kbps for mono audio, so the audio bitrate is capped there.');
+}
+
+// Lowest bitrates size mode goes down to.
+const MIN_VIDEO_KBPS = 80;
+const MIN_AUDIO_KBPS = 48;
 
 /**
  * Size-mode guard rails shared by resolveOptions/estimate/prepareJob:
@@ -571,15 +630,27 @@ function applyLowBitrateCap(options, probe, notes, warnings) {
   if (!(percent > 0) && kept > 0 && (toNumber(options.targetSizeMB) || 10) * MB > kept) {
     notes.push('This video is already under the target size, so it is encoded at about its current size.');
   }
-  const bits = computeTargetBitrates({
+  const computeBits = () => computeTargetBitrates({
     targetBytes: targetBytesFor(probe, options),
     effectiveDuration: duration,
     audioKbps: audioBitrateForEstimate(probe, options)
   });
+  let bits = computeBits();
+  // On a long video the audio alone can eat a small target. Lower it before giving up on the size.
+  if (bits.clamped && options.audio.mode === 'encode' && options.audio.bitrateKbps > MIN_AUDIO_KBPS) {
+    // Aim a little above the video floor, so the overshoot retry still has somewhere to go.
+    const room = Math.max(MIN_AUDIO_KBPS, Math.floor((bits.totalKbps - MIN_VIDEO_KBPS * 1.25) / 8) * 8);
+    if (room < options.audio.bitrateKbps) {
+      options.audio.bitrateKbps = room;
+      notes.push(`The audio is lowered to ${room} kbps to leave room for the picture.`);
+      bits = computeBits();
+    }
+  }
   if (bits.clamped) {
     warnings.push('Target too small for this length - the video bitrate is clamped to 80 kbps.');
   }
-  if (bits.suggestLowerResolution && probe && probe.height > 720) {
+  const picture = croppedSize(probe, options);
+  if (bits.suggestLowerResolution && Math.min(picture.width, picture.height) > 720) {
     if (!options.maxHeight) {
       options.maxHeight = 720;
       notes.push('The bitrate is low for this resolution, so the output is capped at 720p.');
@@ -629,8 +700,22 @@ function resolveOptions(rawOptions, context = {}) {
       burn.trackIndex = 0; // no probe yet (queued job); resolved again when the job starts
     }
   }
+  if (burn.kind === 'track' && burn.trackIndex !== null && probe && Array.isArray(probe.subtitleTracks)) {
+    const picked = probe.subtitleTracks.find((t) => t && t.index === burn.trackIndex);
+    if (picked && !picked.text) {
+      warnings.push('That subtitle track is image-based and cannot be burned in from here.');
+      options.subtitles.burn = { kind: 'none', trackIndex: null, filePath: null };
+    }
+  }
   if (probe && Array.isArray(probe.audioTracks) && probe.audioTracks.length === 0 && options.audio.mode !== 'none') {
     options.audio.mode = 'none';
+  }
+  if (options.crop && probe && probe.width && probe.height) {
+    const { top, bottom, left, right } = options.crop;
+    if (probe.width - left - right < 2 || probe.height - top - bottom < 2) {
+      warnings.push('The crop would remove the whole picture; crop ignored.');
+      options.crop = null;
+    }
   }
 
   if (options.mode === 'remux') {
@@ -639,6 +724,11 @@ function resolveOptions(rawOptions, context = {}) {
   } else {
     applyContainerCompatibility(options, probe, notes);
     applyAudioCopyFallback(options, notes);
+    applyOpusBitrateLimit(options, probe, notes);
+    const trackCount = probe && Array.isArray(probe.audioTracks) ? probe.audioTracks.length : 0;
+    if (trackCount > 1 && options.audio.mode !== 'none') {
+      notes.push(`This video has ${trackCount} audio tracks; only track ${(options.audio.trackIndex || 0) + 1} is kept.`);
+    }
   }
 
   if (options.mode === 'size') {
@@ -693,9 +783,9 @@ function computeTargetBitrates({ targetBytes, effectiveDuration: duration, audio
   }
   const totalKbps = Math.floor((bytes * 8 * 0.96) / seconds / 1000);
   let videoKbps = Math.floor(totalKbps - audioOut);
-  const clamped = videoKbps < 80;
+  const clamped = videoKbps < MIN_VIDEO_KBPS;
   const suggestLowerResolution = !clamped && videoKbps < 400;
-  if (clamped) videoKbps = 80;
+  if (clamped) videoKbps = MIN_VIDEO_KBPS;
   return { totalKbps, audioKbps: audioOut, videoKbps, clamped, suggestLowerResolution, totalBytes: bytes };
 }
 
@@ -755,23 +845,52 @@ function speedToPresetArgs(encoderName, speed) {
 // subtitle burn -> setpts)
 // ---------------------------------------------------------------------------------------------
 
-function computeOutputSize(probe, options) {
-  const srcW = (probe && probe.width) || 0;
-  const srcH = (probe && probe.height) || 0;
-  const cap = options && options.maxHeight;
-  if (!srcW || !srcH) return { width: cap || 0, height: cap || 0 };
-  let height = srcH;
-  if (cap && cap < srcH) height = cap;
-  let width = Math.round((srcW * height) / srcH);
-  if (width % 2 !== 0) width -= 1;
-  if (height % 2 !== 0) height -= 1;
-  return { width: Math.max(2, width), height: Math.max(2, height) };
+function evenDown(value) {
+  return Math.max(2, Math.floor(value / 2) * 2);
 }
 
-// "min(ih,H)" keeps the aspect ratio and never upscales; -2 keeps the width even.
-function scaleFilter(options) {
+// The picture after the crop filter, which rounds down to even sizes on 4:2:0 video.
+function croppedSize(probe, options) {
+  const width = (probe && probe.width) || 0;
+  const height = (probe && probe.height) || 0;
+  const crop = options && options.crop;
+  if (!width || !height || !crop) return { width, height };
+  return {
+    width: evenDown(width - (crop.left || 0) - (crop.right || 0)),
+    height: evenDown(height - (crop.top || 0) - (crop.bottom || 0))
+  };
+}
+
+/**
+ * Size of the finished picture: crop, then the resolution cap, then rotation. This has to follow
+ * what buildVideoFilters does, because the estimate, the summary and the bitrate math all use it.
+ */
+function computeOutputSize(probe, options) {
+  const cap = options && options.maxHeight;
+  const source = croppedSize(probe, options);
+  if (!source.width || !source.height) return { width: cap || 0, height: cap || 0 };
+  if (options && options.mode === 'remux') return source;
+  let { width, height } = source;
+  if (cap) {
+    // Same rounding as ffmpeg's scale filter with -2 on the long side.
+    const portrait = width < height;
+    const short = evenDown(Math.min(cap, portrait ? width : height));
+    const long = Math.round((Math.max(width, height) * short) / Math.min(width, height) / 2) * 2;
+    width = portrait ? short : long;
+    height = portrait ? long : short;
+  }
+  const rotate = Number(options && options.rotate) || 0;
+  const size = { width: evenDown(width), height: evenDown(height) };
+  return rotate === 90 || rotate === 270 ? { width: size.height, height: size.width } : size;
+}
+
+// The cap is the "p" number people know (1080p is 1920x1080 or 1080x1920), so it limits the short
+// side. min() never upscales and -2 keeps the aspect ratio with an even long side.
+function scaleFilter(options, probe) {
   const cap = options.maxHeight;
   if (!cap) return null;
+  const { width, height } = croppedSize(probe, options);
+  if (width && height && width < height) return `scale='trunc(min(iw,${cap})/2)*2':-2:flags=bicubic`;
   return `scale=-2:'trunc(min(ih,${cap})/2)*2':flags=bicubic`;
 }
 
@@ -850,7 +969,7 @@ function buildVideoFilters(options, probe, encoder) {
   if (opts.deinterlace) chain.push('bwdif');
   const crop = cropFilter(opts);
   if (crop) chain.push(crop);
-  const scale = scaleFilter(opts);
+  const scale = scaleFilter(opts, probe);
   // 4:2:0 encoders reject odd frame sizes; a crop or an odd source can produce one.
   const oddSource = probe && ((probe.width % 2) || (probe.height % 2));
   if (!scale && (crop || oddSource)) chain.push('crop=trunc(iw/2)*2:trunc(ih/2)*2');
@@ -983,6 +1102,9 @@ function audioCodecName(codec) {
   return 'aac';
 }
 
+// libopus only accepts these channel layouts.
+const OPUS_LAYOUT_FILTER = 'aformat=channel_layouts=mono|stereo|quad|5.1|7.1';
+
 function audioMapIndex(options) {
   const idx = options.audio && options.audio.trackIndex;
   return Number.isFinite(idx) && idx >= 0 ? idx : 0;
@@ -1043,20 +1165,14 @@ function buildFfmpegArgs(job) {
 
   // ----- stream mapping -----
   const hasVideo = !(probe && probe.hasVideo === false);
-  if (hasVideo) args.push('-map', '0:v:0');
+  if (hasVideo) args.push('-map', `0:v:${(probe && probe.videoIndex) || 0}`);
   const hasAudio = !(probe && Array.isArray(probe.audioTracks) && probe.audioTracks.length === 0);
   const wantsAudio = opts.audio.mode !== 'none' && hasAudio;
-  if (wantsAudio && !isPass1) args.push('-map', `0:a:${audioMapIndex(opts)}?`);
-  if (opts.subtitles.keepSoft && opts.container !== 'webm' && !isPass1) {
-    const tracks = probe && Array.isArray(probe.subtitleTracks) ? probe.subtitleTracks : null;
-    if (!tracks) {
-      args.push('-map', '0:s?');
-    } else if (opts.container === 'mkv') {
-      if (tracks.length) args.push('-map', '0:s?');
-    } else {
-      for (const t of tracks) if (t && t.text) args.push('-map', `0:s:${t.index}`);
-    }
-  }
+  // Convert only keeps every audio track; an encode keeps the selected one.
+  if (wantsAudio && !isPass1) args.push('-map', remux ? '0:a?' : `0:a:${audioMapIndex(opts)}?`);
+  const softSubs = isPass1 ? [] : softSubtitlePlan(opts, probe);
+  if (softSubs === null) args.push('-map', '0:s?');
+  else for (const t of softSubs) args.push('-map', `0:s:${t.index}`);
 
   // ----- video -----
   if (hasVideo) {
@@ -1077,6 +1193,10 @@ function buildFfmpegArgs(job) {
   if (wantsAudio && !isPass1) {
     if (opts.audio.mode === 'copy') {
       args.push('-c:a', 'copy');
+      for (const index of opts.audio.encodeTracks || []) {
+        args.push(`-c:a:${index}`, audioCodecName(opts.audio.codec), `-b:a:${index}`, `${opts.audio.bitrateKbps}k`);
+        if (opts.audio.codec === 'opus') args.push(`-filter:a:${index}`, OPUS_LAYOUT_FILTER);
+      }
     } else {
       args.push('-c:a', audioCodecName(opts.audio.codec));
       args.push('-b:a', `${Math.round(toNumber(opts.audio.bitrateKbps) || 128)}k`);
@@ -1084,17 +1204,18 @@ function buildFfmpegArgs(job) {
       else if (opts.audio.channels === 1) args.push('-ac', '1');
       const audioFilters = [
         buildAudioFilters(opts),
-        opts.audio.codec === 'opus' ? 'aformat=channel_layouts=mono|stereo|quad|5.1|7.1' : ''
+        opts.audio.codec === 'opus' ? OPUS_LAYOUT_FILTER : ''
       ].filter(Boolean).join(',');
       if (audioFilters) args.push('-af', audioFilters);
     }
   }
 
   // ----- subtitles -----
-  const hasTextSubs = !(probe && Array.isArray(probe.subtitleTracks)) || probe.subtitleTracks.some((t) => t && t.text);
-  if (opts.subtitles.keepSoft && opts.container !== 'webm' && !isPass1) {
-    if (opts.container === 'mp4' || opts.container === 'mov') { if (hasTextSubs) args.push('-c:s', 'mov_text'); }
-    else if (opts.container === 'mkv') args.push('-c:s', 'copy');
+  if (softSubs === null || softSubs.length > 0) {
+    args.push('-c:s', opts.container === 'mkv' ? 'copy' : 'mov_text');
+    (softSubs || []).forEach((t, i) => {
+      if (t.codec === 'srt') args.push(`-c:s:${i}`, 'srt');
+    });
   }
 
   if (isPass1) args.push('-an');
@@ -1109,6 +1230,49 @@ function buildFfmpegArgs(job) {
     args.push(outputPath);
   }
   return args;
+}
+
+// Audio the app's own player can decode, per preview container.
+const PREVIEW_AUDIO_SUPPORT = { mp4: ['aac', 'mp3', 'opus'], webm: ['opus', 'vorbis'] };
+
+/**
+ * Turns resolved job options into the options for a short sample that plays in the Compare view.
+ * The picture settings and the bitrate stay those of the full job; only the container, the audio
+ * and the trim change. Convert only keeps the source codec, so it follows that codec.
+ * @returns {{ options: object, videoKbps: number, audioKbps: number }}
+ */
+function buildPreviewPlan({ probe, options, start, end }) {
+  const preview = cloneOptions(options);
+  const remux = preview.mode === 'remux';
+  const codec = remux ? String((probe && probe.vcodec) || '').toLowerCase() : preview.codec;
+  preview.container = ['vp8', 'vp9', 'av1'].includes(codec) ? 'webm' : 'mp4';
+  // A codec neither of them can hold (ProRes...) still gets a sample, just in Matroska.
+  if (remux) applyRemuxContainerRules(preview, probe, [], []);
+
+  const audio = preview.audio;
+  if (audio.mode !== 'none') {
+    if (remux) audio.mode = 'copy';
+    delete audio.encodeTracks;
+    const playable = PREVIEW_AUDIO_SUPPORT[preview.container];
+    const tracks = remux ? (probe && probe.audioTracks) || [] : [selectedAudioTrack(preview, probe)].filter(Boolean);
+    const copyWorks = !playable || tracks.every((t) => playable.includes(String(t.codec).toLowerCase()));
+    if (audio.mode === 'copy' && !copyWorks) {
+      audio.mode = 'encode';
+      audio.codec = 'aac';
+    }
+    if (audio.mode === 'encode' && preview.container === 'webm') audio.codec = 'opus';
+    applyOpusBitrateLimit(preview, probe, []);
+  }
+  preview.subtitles.keepSoft = false;
+  preview.trim = { start, end };
+
+  const audioKbps = audioBitrateForEstimate(probe, options);
+  // The bitrate of the finished file, not of the sample: a sample-sized share of the target spread
+  // over the whole length would come out far too low.
+  const videoKbps = preview.mode === 'size'
+    ? computeTargetBitrates({ targetBytes: targetBytesFor(probe, options), effectiveDuration: effectiveDuration(probe, options), audioKbps }).videoKbps
+    : 0;
+  return { options: preview, videoKbps, audioKbps };
 }
 
 function audioBitrateForEstimate(probe, options) {
@@ -1178,11 +1342,31 @@ function parseProgressBlock(text) {
   return result;
 }
 
+/**
+ * Feeds raw `-progress` chunks to parseProgressBlock. A chunk can end in the middle of a number,
+ * so only the text up to the last finished block is parsed and the rest waits for the next chunk.
+ * @param {(block: object) => void} onBlock
+ * @returns {(chunk: Buffer | string) => void}
+ */
+function createProgressReader(onBlock) {
+  let pending = '';
+  return (chunk) => {
+    pending += chunk.toString();
+    const finished = pending.match(/^[\s\S]*progress=[a-z]+\r?\n/);
+    if (!finished) return;
+    pending = pending.slice(finished[0].length);
+    const block = parseProgressBlock(finished[0]);
+    if (block) onBlock(block);
+  };
+}
+
 // ---------------------------------------------------------------------------------------------
 // ffmpeg -i output parsing (ProbeInfo, spec 4.1)
 // ---------------------------------------------------------------------------------------------
 
 const TEXT_SUBTITLE_CODECS = ['subrip', 'ass', 'ssa', 'webvtt', 'mov_text'];
+// A cover image that is not flagged "attached pic" (common in MKV) uses one of these codecs.
+const STILL_IMAGE_CODECS = ['png', 'mjpeg', 'bmp', 'gif', 'webp', 'tiff'];
 
 function parseDuration(text) {
   const m = String(text).match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
@@ -1230,6 +1414,7 @@ function parseProbeOutput(stderr, filePath, size = 0) {
     container: '',
     rotation: 0,
     hasVideo: false,
+    videoIndex: 0,
     audioTracks: [],
     subtitleTracks: []
   };
@@ -1250,6 +1435,8 @@ function parseProbeOutput(stderr, filePath, size = 0) {
   const streamRe = /^\s*Stream #0:(\d+)(?:\[[^\]]*\])?(?:\(([^)]*)\))?:\s*(Video|Audio|Subtitle|Data|Attachment):/;
   const resRe = /(\d{2,5})x(\d{2,5})/;
 
+  const videoStreams = [];
+  let videoCount = 0;
   let audioCount = 0;
   let subtitleCount = 0;
   let pendingTrack = null;
@@ -1273,13 +1460,18 @@ function parseProbeOutput(stderr, filePath, size = 0) {
       const res = line.match(resRe);
       const fps = line.match(/([0-9.]+)\s*fps\b/);
       const kbps = line.match(/(\d+)\s*kb\/s\b/);
-      if (!probe.hasVideo && !isCover) {
-        probe.hasVideo = true;
-        probe.vcodec = codec;
-        if (res) { probe.width = Number(res[1]); probe.height = Number(res[2]); }
-        if (fps) probe.fps = parseFloat(fps[1]);
-        if (kbps) probe.videoKbps = Number(kbps[1]);
+      if (!isCover) {
+        videoStreams.push({
+          line,
+          index: videoCount,
+          codec,
+          width: res ? Number(res[1]) : 0,
+          height: res ? Number(res[2]) : 0,
+          fps: fps ? parseFloat(fps[1]) : 0,
+          kbps: kbps ? Number(kbps[1]) : 0
+        });
       }
+      videoCount += 1;
     } else if (type === 'Audio') {
       const codecMatch = line.match(/Audio:\s*([a-zA-Z0-9_-]+)/);
       const kbps = line.match(/(\d+)\s*kb\/s\b/);
@@ -1310,9 +1502,21 @@ function parseProbeOutput(stderr, filePath, size = 0) {
     }
   }
 
+  // The main video is the first moving one; a still image only counts when nothing else is there.
+  const mainVideo = videoStreams.find((v) => !STILL_IMAGE_CODECS.includes(v.codec.toLowerCase())) || videoStreams[0];
+  if (mainVideo) {
+    probe.hasVideo = true;
+    probe.videoIndex = mainVideo.index;
+    probe.vcodec = mainVideo.codec;
+    probe.width = mainVideo.width;
+    probe.height = mainVideo.height;
+    probe.fps = mainVideo.fps;
+    probe.videoKbps = mainVideo.kbps;
+  }
+
   // Some builds put resolution/fps on a continuation line of the video stream.
-  if (probe.hasVideo && (!probe.width || !probe.height || !probe.fps)) {
-    const blockStart = text.indexOf('Video:');
+  if (mainVideo && (!probe.width || !probe.height || !probe.fps)) {
+    const blockStart = text.indexOf(mainVideo.line);
     if (blockStart !== -1) {
       const next = text.indexOf('Stream #0:', blockStart + 1);
       const block = text.slice(blockStart, next === -1 ? undefined : next);
@@ -1444,7 +1648,7 @@ function estimate({ probe, options, capabilities, customPresets } = {}) {
   if (opts.mode === 'remux') {
     estimateKind = 'remux';
     const inputSize = (probe && probe.size) || 0;
-    estimatedBytes = inputSize > 0 ? Math.round(inputSize * 0.99) : null;
+    estimatedBytes = inputSize > 0 ? Math.round((keptSourceBytes(probe, opts) || inputSize) * 0.99) : null;
     videoKbps = (probe && probe.videoKbps) || 0;
   } else if (opts.mode === 'size') {
     estimateKind = 'exact-target';
@@ -1493,9 +1697,10 @@ function summarizeOptions(options, encoder, probe) {
     parts.push(`convert to ${String(opts.container).toUpperCase()}`);
     return parts.join(' \u00b7 ');
   }
+  // The real result, not the cap: a 480p clip stays 480p under a 720p cap.
   const size = computeOutputSize(probe, opts);
-  if (opts.maxHeight) parts.push(`${opts.maxHeight}p`);
-  else if (size.height) parts.push(`${size.height}p`);
+  const lines = Math.min(size.width, size.height);
+  if (lines) parts.push(`${lines}p`);
   if (opts.mode === 'size') {
     if (opts.targetSizePercent !== null) parts.push(`${opts.targetSizePercent}% of original`);
     else parts.push(`${formatMB((toNumber(opts.targetSizeMB) || 10) * MB)} target`);
@@ -1550,6 +1755,7 @@ module.exports = {
   nullOutputPath,
   buildFfmpegArgs,
   parseProgressBlock,
+  createProgressReader,
   parseProbeOutput,
   parseEncodersList,
   parseFiltersList,
@@ -1559,5 +1765,6 @@ module.exports = {
   sanitizeFilename,
   audioBitrateForEstimate,
   audioCodecName,
-  applyLowBitrateCap
+  applyLowBitrateCap,
+  buildPreviewPlan
 };

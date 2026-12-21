@@ -347,8 +347,9 @@ function probeSafe(filePath) {
 }
 
 function fillSizes() {
+  const opened = overlay;
   Promise.all([probeSafe(session.originalPath), probeSafe(session.compressedPath)]).then(([originalProbe, compressedProbe]) => {
-    if (!overlay) return;
+    if (overlay !== opened) return; // closed, or another pair was opened meanwhile
     const originalSize = originalProbe && Number(originalProbe.size) > 0 ? ` · ${formatBytes(originalProbe.size)}` : '';
     const compressedSize = compressedProbe && Number(compressedProbe.size) > 0 ? ` · ${formatBytes(compressedProbe.size)}` : '';
     if (originalTag) originalTag.textContent = `Original${originalSize}`;
@@ -605,7 +606,7 @@ function openCompare(payload) {
     Promise.resolve(window.electronAPI.getFileUrl(payload.compressedPath))
   ])
     .then(([originalUrl, compressedUrl]) => {
-      if (!overlay || !originalVideo || !compressedVideo) return;
+      if (overlay !== wrap) return; // closed, or another pair was opened meanwhile
       originalVideo.src = originalUrl;
       compressedVideo.src = compressedUrl;
       originalVideo.load();
@@ -622,7 +623,9 @@ function openCompare(payload) {
         updateProgress(0, loopLength());
       }, { once: true });
     })
-    .catch((err) => showError('Could not open these files for playback', err));
+    .catch((err) => {
+      if (overlay === wrap) showError('Could not open these files for playback', err);
+    });
 
   if (playBtn) {
     try {

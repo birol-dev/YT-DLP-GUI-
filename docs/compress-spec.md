@@ -19,16 +19,16 @@ download-complete card, auto-compress after download, and a watch folder.
 ### 1.2 Goal (top-level mode, segmented control)
 | Mode | What it does |
 |------|--------------|
-| **Target size** | "Fit under N MB" (chips 8 / 10 / 25 / 50 / 100 / custom) or "% of original" (25/50/75). Bitrate is computed from duration. Software encoders use **two-pass**; GPU encoders use one-pass VBR and **auto-retry once** at a lower bitrate if the result is over target. |
+| **Target size** | "Fit under N MB" (chips 8 / 10 / 25 / 50 / 100 / custom) or "% of original" (25/50/75). Bitrate is computed from duration. Software encoders use **two-pass**; GPU encoders use one-pass VBR. A result over the target is **retried up to twice** at a lower bitrate. |
 | **Quality** | Slider 0–100 (labels: Smallest · Small · Balanced · High · Best). Mapped to CRF/CQ per encoder. |
-| **Convert only** | Lossless remux (`-c copy`) into another container (MKV→MP4 etc.), optional trim. All filters disabled in this mode. |
+| **Convert only** | Lossless remux (`-c copy`) into another container (MKV→MP4 etc.), optional trim. All filters disabled in this mode. Every audio and subtitle track is kept; only tracks the container cannot hold are re-encoded or left out, with a note. |
 
 ### 1.3 Video
 - Codec: H.264 · H.265/HEVC · AV1 · VP9 (only those the FFmpeg build can actually encode).
 - Encoder: **Auto** (prefer verified GPU: NVENC → QSV → AMF → VideoToolbox, else software) or an
   explicit encoder from the verified list. GPU badge shown when used.
 - Speed: Fast · Balanced · Slow (maps to encoder presets).
-- Resolution cap: Source · 2160 · 1440 · 1080 · 720 · 480 · 360 (max height, aspect kept, never upscale, even dims).
+- Resolution cap: Source · 2160 · 1440 · 1080 · 720 · 480 · 360 (limits the short side, so 1080p is 1920x1080 or 1080x1920; aspect kept, never upscale, even dims).
 - FPS cap: Source · 60 · 30 · 24 · 15 (never increases).
 
 ### 1.4 Picture (Handbrake tools)
@@ -174,11 +174,13 @@ audio `{ mode:'encode', codec:'aac', bitrateKbps:128, channels:'source', normali
 - Effective duration `D = (trimEnd ?? duration) - (trimStart ?? 0)`, divided by `speedFactor`.
 - Target bits: `targetBytes * 8 * 0.96` (container overhead margin). Audio kbps subtracted
   (0 if none). `videoKbps = floor(totalKbps - audioKbps)`. If `videoKbps < 80` → error-level warning
-  "Target too small for this length" and clamp to 80; if `< 400` and height > 720 → warning suggesting 720p
+  "Target too small for this length" and clamp to 80. Before that, encoded audio is lowered (not below 48 kbps, with a
+  note) to make room. If `< 400` and the short side > 720 → warning suggesting 720p
   (and if `maxHeight` is null, auto-cap to 720 with a note in `warnings`).
 - Container compat: webm ⇒ codec vp9/av1 + audio opus (auto-switch + note). mp4/mov + opus ⇒ aac (note).
   mp3 in webm ⇒ opus. Audio `copy` falls back to encode when trim with speed≠1, normalize, volume,
   channels change, or codec incompatible with container.
+- Mono Opus is capped at 256 kbps (a libopus limit).
 - Remux mode ignores every filter; if any are set, `warnings` notes they were ignored.
 - Quality→rate control: x264 CRF `round(34 - q*0.18)` (q=0→34, 100→16); x265 `round(36 - q*0.18)`;
   libaom/libsvtav1 CRF `round(52 - q*0.30)`; vp9 CRF `round(50 - q*0.30)` with `-b:v 0`;
@@ -189,10 +191,11 @@ audio `{ mode:'encode', codec:'aac', bitrateKbps:128, channels:'source', normali
   vp9 `-deadline good -cpu-used 5/3/1 -row-mt 1`.
 - Size mode, software: two passes (`-pass 1 -passlogfile <tmp> -an -f null NUL|/dev/null`, then pass 2).
   libaom: two-pass too; svtav1: one pass `-b:v` (no 2-pass support in ffmpeg) treated like GPU.
-  GPU: `-b:v V -maxrate 1.5V -bufsize 2V`, one pass, then if `outputBytes > targetBytes` retry once with
-  `V * (targetBytes/outputBytes) * 0.95`.
+  GPU: `-b:v V -maxrate 1.5V -bufsize 2V`, one pass. If `outputBytes > targetBytes`, retry with
+  `V * (targetBytes/outputBytes) * 0.95`, at most twice (two-pass encoders rerun pass 2 only).
 - Filter chain order: deinterlace → crop → scale → fps → rotate/flip → denoise → subtitles burn → setpts.
-  Scale: `scale=-2:min(ih\,H)` style (never upscale, even width). Rotation via transpose. Pixel format
+  Scale: `scale=-2:min(ih\,H)` for landscape, `scale=min(iw\,H):-2` for portrait (never upscale, even sizes).
+  `computeOutputSize` must mirror this chain: estimate, summary and bitrate math all depend on it. Rotation via transpose. Pixel format
   `yuv420p` for h264/hevc(8-bit) for compatibility.
 - Audio chain: atempo (split into factors within 0.5–2) → loudnorm → volume.
 - Output path: `<dir>/<sanitized base><suffix>.<ext>`, collision counter, temp `<final>.partial`, `-f` explicit.

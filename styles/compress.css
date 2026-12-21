@@ -290,6 +290,12 @@
   background-color: hsl(var(--primary) / 0.08);
 }
 
+.cmp-hint-chip[aria-pressed="true"] {
+  border-color: hsl(var(--primary));
+  color: hsl(var(--foreground));
+  background-color: hsl(var(--primary) / 0.14);
+}
+
 .cmp-hint-chip svg {
   color: hsl(var(--primary));
   opacity: 0.8;

@@ -111,7 +111,7 @@ function verifyEncoder(name) {
         '-hide_banner', '-loglevel', 'error',
         '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=30',
         '-t', '0.3', '-pix_fmt', 'yuv420p', '-c:v', name, '-f', 'null', helpers.nullOutputPath()
-      ]);
+      ], { group: 'probe' });
     } catch (e) {
       resolve(false);
       return;
@@ -300,6 +300,7 @@ async function detectCrop(filePath) {
     const args = [
       '-hide_banner', '-loglevel', 'info',
       '-ss', Number(start).toFixed(3), '-i', filePath, '-t', '1',
+      '-map', `0:v:${probe.videoIndex || 0}`,
       '-vf', 'cropdetect=limit=24:round=2', '-f', 'null', helpers.nullOutputPath()
     ];
     const res = await runShortCommand(args, { timeoutMs: 20000, group: 'probe' });
@@ -540,9 +541,7 @@ function runFfmpegOnce(job, state, { pass, args }) {
     const offset = state.progressOffset || 0;
     const passes = state.passes || 1;
 
-    proc.stdout.on('data', (data) => {
-      const block = helpers.parseProgressBlock(data.toString());
-      if (!block) return;
+    proc.stdout.on('data', helpers.createProgressReader((block) => {
       if (block.done) return;
       if (block.fps !== null) job.fps = block.fps;
       if (block.speed !== null) job.speed = block.speed;
@@ -567,7 +566,7 @@ function runFfmpegOnce(job, state, { pass, args }) {
         // Progress-only updates are throttled to <= 4/s.
         emitQueue(false);
       }
-    });
+    }));
 
     const finish = (code, error) => {
       state.currentProc = null;
@@ -710,8 +709,8 @@ async function encodeJob(job) {
   }
   if (state.cancelRequested) throw cancelledError();
 
-  // Size mode: retry once with a corrected bitrate when the target is missed. Two-pass encodes
-  // can overshoot on short clips; they rerun only pass 2, since the pass-1 stats stay valid.
+  // Size mode: staying under the target is the point, so an overshoot is retried up to twice with a
+  // corrected bitrate. Two-pass encodes rerun only pass 2, since the pass-1 stats stay valid.
   while (state.options.mode === 'size' && state.targetBytes > 0 && (job.attempt || 1) <= 2) {
     const size = fileSizeOrZero(partial);
     if (size <= state.targetBytes) break;
@@ -1057,15 +1056,6 @@ function cancelPreview() {
   return Promise.resolve({ ok: true });
 }
 
-// Always browser-playable: VP9/AV1 go to WebM, everything else to MP4. Convert-only previews
-// follow the source codec, since there is nothing to re-encode.
-function previewContainer(options, probe) {
-  const codec = options.mode === 'remux'
-    ? String((probe && probe.vcodec) || '').toLowerCase()
-    : options.codec;
-  return codec === 'vp9' || codec === 'av1' ? 'webm' : 'mp4';
-}
-
 function buildPreviewOutputPath(inputPath, container) {
   try { fs.mkdirSync(PREVIEW_DIR, { recursive: true }); } catch (e) {}
   const base = helpers.sanitizeFilename(path.basename(inputPath, path.extname(inputPath)), 'preview');
@@ -1101,7 +1091,6 @@ async function runPreview(payload) {
   }
   const customPresets = Array.isArray(ctx.settings.compressCustomPresets) ? ctx.settings.compressCustomPresets : [];
   const resolved = helpers.resolveOptions(options || {}, { probe, capabilities, customPresets });
-  const previewOptions = helpers.cloneOptions(resolved.options);
 
   const totalDuration = probe.duration || Number(durationSeconds) || 10;
   const requestedDuration = Number(durationSeconds);
@@ -1113,25 +1102,15 @@ async function runPreview(payload) {
 
   // Single pass with the finished job's settings. Size mode reuses the full-file bitrate so the
   // sample looks like the real result; quality mode just uses the same CRF.
-  const container = previewContainer(previewOptions, probe);
-  previewOptions.container = container;
-  if (container === 'webm' && previewOptions.audio.mode !== 'none') {
-    previewOptions.audio.mode = 'encode';
-    previewOptions.audio.codec = 'opus';
-  }
-  previewOptions.trim = { start, end: Math.min(totalDuration, start + sampleDuration) };
+  const plan = helpers.buildPreviewPlan({
+    probe,
+    options: resolved.options,
+    start,
+    end: Math.min(totalDuration, start + sampleDuration)
+  });
+  const previewOptions = plan.options;
 
-  const audioKbps = helpers.audioBitrateForEstimate(probe, previewOptions);
-  let videoKbps = 0;
-  if (previewOptions.mode === 'size') {
-    videoKbps = helpers.computeTargetBitrates({
-      targetBytes: helpers.targetBytesFor(probe, previewOptions),
-      effectiveDuration: helpers.effectiveDuration(probe, resolved.options),
-      audioKbps
-    }).videoKbps;
-  }
-
-  const previewPath = buildPreviewOutputPath(inputPath, container);
+  const previewPath = buildPreviewOutputPath(inputPath, previewOptions.container);
   previewState.files.push(previewPath);
   trimPreviewFiles();
   const args = helpers.buildFfmpegArgs({
@@ -1142,8 +1121,8 @@ async function runPreview(payload) {
     encoder: resolved.encoder,
     pass: null,
     passlogfile: null,
-    videoKbps,
-    audioKbps
+    videoKbps: plan.videoKbps,
+    audioKbps: plan.audioKbps
   });
 
   try {
@@ -1196,10 +1175,10 @@ async function runPreview(payload) {
   const sampleBytes = fileSizeOrZero(previewPath);
   const sampleEffective = helpers.effectiveDuration(probe, previewOptions);
   let projectedBytes = sampleBytes;
-  if (previewOptions.mode === 'size') {
-    projectedBytes = helpers.targetBytesFor(probe, previewOptions);
-  } else if (previewOptions.mode === 'remux') {
-    projectedBytes = probe.size || sampleBytes;
+  if (previewOptions.mode === 'size' || previewOptions.mode === 'remux') {
+    // Both follow from the full job, not from the sample.
+    const full = helpers.estimate({ probe, options: options || {}, capabilities, customPresets });
+    projectedBytes = full.estimatedBytes || sampleBytes;
   } else if (sampleEffective > 0) {
     const fullDuration = helpers.effectiveDuration(probe, resolved.options);
     projectedBytes = Math.round(sampleBytes * (fullDuration / sampleEffective));

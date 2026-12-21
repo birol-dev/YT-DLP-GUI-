@@ -762,7 +762,7 @@ function refreshSummaries() {
   if (ui.subsNote) {
     const caps = state.capabilities;
     const burnPossible = !caps || !caps.features || caps.features.subtitlesBurn !== false;
-    if (mode === 'remux') ui.subsNote.textContent = 'Convert only keeps existing subtitle tracks untouched.';
+    if (mode === 'remux') ui.subsNote.textContent = 'Convert only keeps the existing subtitle tracks the container can hold.';
     else if (!burnPossible) ui.subsNote.textContent = 'This FFmpeg build has no libass support, so burn-in is unavailable.';
     else ui.subsNote.textContent = 'Burn-in needs libass support in the bundled FFmpeg; soft subs are kept when the container supports them.';
   }
@@ -950,7 +950,10 @@ function renderHintChips() {
     btn.className = 'cmp-hint-chip';
     btn.textContent = preset.label || preset.id;
     btn.title = preset.description || `Use the ${preset.label || preset.id} preset for your next file`;
-    btn.setAttribute('aria-pressed', 'false');
+    // The chips are rebuilt whenever a preset is saved or deleted; keep the picked one marked.
+    const armed = state.pendingPresetId === preset.id;
+    btn.classList.toggle('is-active', armed);
+    btn.setAttribute('aria-pressed', armed ? 'true' : 'false');
     btn.addEventListener('click', () => {
       state.pendingPresetId = preset.id;
       ui.hintChips.querySelectorAll('.cmp-hint-chip').forEach((c) => {

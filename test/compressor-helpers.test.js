@@ -496,9 +496,10 @@ describe('compressor helpers: bitrate math', () => {
     assert.ok(exact.videoKbps > 0);
     assert.ok(exact.warnings.every((w) => !/clamped/.test(w)));
 
-    const clamped = helpers.estimate({ probe: PROBE, options: { mode: 'size', targetSizeMB: 1 } });
+    // Out of reach even with the audio at its floor (48 kbps audio + 80 kbps video for 60 s is ~1 MB).
+    const clamped = helpers.estimate({ probe: PROBE, options: { mode: 'size', targetSizeMB: 0.5 } });
     assert.ok(clamped.warnings.some((w) => /clamped/i.test(w)));
-    assert.ok(clamped.estimatedBytes > helpers.MB, 'a clamped target cannot reach the request');
+    assert.ok(clamped.estimatedBytes > 0.5 * helpers.MB, 'a clamped target cannot reach the request');
   });
 
   test('estimate in quality mode is a heuristic and remux uses the input size', () => {
@@ -1144,4 +1145,221 @@ describe('Size targets follow the kept part of the source', () => {
     const resolved = helpers.resolveOptions({ mode: 'size', targetSizeMB: 10 }, { probe: { ...probe, duration: 0 } });
     assert.ok(resolved.warnings.some((w) => /length/.test(w)), resolved.warnings.join(' | '));
   });
+});
+
+describe('compressor helpers: output size follows the filter chain', () => {
+  const size = (probe, options) => {
+    const s = helpers.computeOutputSize(probe, options);
+    return `${s.width}x${s.height}`;
+  };
+  const LANDSCAPE = { width: 1920, height: 1080 };
+  const PORTRAIT = { width: 1080, height: 1920 };
+
+  test('the resolution cap limits the short side, so portrait video keeps its detail', () => {
+    assert.strictEqual(size(LANDSCAPE, { maxHeight: 720 }), '1280x720');
+    assert.strictEqual(size(PORTRAIT, { maxHeight: 720 }), '720x1280');
+    assert.strictEqual(size(PORTRAIT, { maxHeight: 1080 }), '1080x1920', 'Reels stay full HD');
+    assert.strictEqual(size({ width: 640, height: 360 }, { maxHeight: 720 }), '640x360', 'never upscales');
+    const chain = helpers.buildVideoFilters({ mode: 'quality', maxHeight: 720, codec: 'h264' }, PORTRAIT, 'libx264');
+    assert.ok(chain.includes("scale='trunc(min(iw,720)/2)*2':-2:flags=bicubic"), chain);
+  });
+
+  test('rotation swaps the sides and a crop is taken off before the cap', () => {
+    assert.strictEqual(size(LANDSCAPE, { maxHeight: 720, rotate: 90 }), '720x1280');
+    assert.strictEqual(size(LANDSCAPE, { rotate: 270 }), '1080x1920');
+    assert.strictEqual(size(LANDSCAPE, { rotate: 180 }), '1920x1080');
+    assert.strictEqual(size(LANDSCAPE, { crop: { top: 200, bottom: 400, left: 0, right: 0 }, maxHeight: 720 }), '1920x480');
+    assert.strictEqual(size(LANDSCAPE, { crop: { top: 100, bottom: 101, left: 0, right: 0 } }), '1920x878');
+  });
+
+  test('a crop that removes the whole picture is ignored with a warning', () => {
+    const resolved = helpers.resolveOptions({ crop: { top: 700, bottom: 500 } }, { probe: PROBE });
+    assert.strictEqual(resolved.options.crop, null);
+    assert.ok(resolved.warnings.some((w) => /crop/i.test(w)));
+  });
+
+  test('the summary names the real result, not the cap', () => {
+    const small = { ...PROBE, width: 480, height: 360 };
+    assert.match(helpers.summarizeOptions(helpers.resolveOptions({ presetId: 'discord' }, { probe: small }).options, 'libx264', small), /· 360p ·/);
+  });
+});
+
+describe('compressor helpers: tracks', () => {
+  const track = (index, codec, channels = 2) => ({ index, codec, channels, lang: 'eng', title: '', kbps: 128 });
+
+  test('convert only keeps every audio track, whatever the disabled track picker says', () => {
+    const probe = { ...PROBE, audioTracks: [track(0, 'aac'), track(1, 'dts')] };
+    const { resolved, args } = argsFor({ mode: 'remux', container: 'mkv', audio: { trackIndex: 1 } }, { probe });
+    assert.strictEqual(resolved.options.audio.trackIndex, null);
+    assert.ok(args.join(' ').includes('-map 0:a? '), args.join(' '));
+    assert.ok(args.join(' ').includes('-c:a copy'));
+  });
+
+  test('only the audio tracks the container cannot hold are re-encoded', () => {
+    const probe = { ...PROBE, audioTracks: [track(0, 'aac'), track(1, 'opus')] };
+    const { resolved, args } = argsFor({ mode: 'remux', container: 'mov' }, { probe });
+    const cmd = args.join(' ');
+    assert.ok(cmd.includes('-c:a copy -c:a:1 aac -b:a:1 192k'), cmd);
+    assert.ok(resolved.notes.some((n) => /opus/.test(n) && /re-encoded/.test(n)));
+  });
+
+  test('convert only keeps subtitles, as the tab says', () => {
+    assert.ok(joined({ mode: 'remux', container: 'mp4' }).includes('-map 0:s:0'));
+    // Matroska has no mov_text, so those tracks become SRT instead of failing the whole job.
+    const movText = { ...PROBE, subtitleTracks: [{ index: 0, codec: 'mov_text', text: true }] };
+    assert.ok(joined({ mode: 'remux', container: 'mkv' }, { probe: movText }).includes('-c:s copy -c:s:0 srt'));
+    const pgs = { ...PROBE, subtitleTracks: [{ index: 0, codec: 'hdmv_pgs_subtitle', text: false }] };
+    const resolved = helpers.resolveOptions({ mode: 'remux', container: 'mp4' }, { probe: pgs });
+    assert.ok(resolved.notes.some((n) => /subtitle/.test(n) && /left out/.test(n)), resolved.notes.join('|'));
+  });
+
+  test('an encode says when it drops the other audio tracks', () => {
+    const probe = { ...PROBE, audioTracks: [track(0, 'aac'), track(1, 'aac')] };
+    assert.ok(helpers.resolveOptions({}, { probe }).notes.some((n) => /2 audio tracks; only track 1/.test(n)));
+    assert.ok(helpers.resolveOptions({ audio: { trackIndex: 1 } }, { probe }).notes.some((n) => /only track 2/.test(n)));
+  });
+
+  test('mono Opus is capped at 256 kbps, also when WebM forces the codec', () => {
+    const mono = { ...PROBE, audioTracks: [track(0, 'aac', 1)] };
+    const webm = helpers.resolveOptions({ container: 'webm', audio: { codec: 'aac', bitrateKbps: 320 } }, { probe: mono });
+    assert.strictEqual(webm.options.audio.codec, 'opus');
+    assert.strictEqual(webm.options.audio.bitrateKbps, 256);
+    const stereo = helpers.resolveOptions({ container: 'webm', audio: { bitrateKbps: 320 } }, { probe: PROBE });
+    assert.strictEqual(stereo.options.audio.bitrateKbps, 320);
+  });
+
+  test('an image-based subtitle track cannot be picked for burn-in', () => {
+    const probe = { ...PROBE, subtitleTracks: [{ index: 0, codec: 'hdmv_pgs_subtitle', text: false }] };
+    const resolved = helpers.resolveOptions({ subtitles: { burn: { kind: 'track', trackIndex: 0 } } }, { probe });
+    assert.strictEqual(resolved.options.subtitles.burn.kind, 'none');
+    assert.ok(resolved.warnings.some((w) => /image-based/.test(w)));
+  });
+
+  test('a cover image stored before the real video is not taken for it', () => {
+    const probe = helpers.parseProbeOutput([
+      "Input #0, matroska,webm, from 'x.mkv':",
+      '  Duration: 00:00:04.00, start: 0.000000, bitrate: 15000 kb/s',
+      '  Stream #0:0: Video: png (MPNG / 0x474E504D), rgb24(pc), 640x360, 25 fps, 25 tbr, 1k tbn',
+      '  Stream #0:1: Video: h264 (High), yuv420p(progressive), 1920x1080, 30 fps, 30 tbr, 1k tbn (default)'
+    ].join('\n'), 'x.mkv', 1000);
+    assert.strictEqual(probe.vcodec, 'h264');
+    assert.strictEqual(probe.width, 1920);
+    assert.strictEqual(probe.videoIndex, 1);
+    assert.ok(joined({}, { probe }).includes('-map 0:v:1'));
+  });
+
+  test('a motion-JPEG recording is still a video', () => {
+    const probe = helpers.parseProbeOutput('Input #0, avi, from \'x.avi\':\n  Stream #0:0: Video: mjpeg (MJPG), yuvj422p(pc), 1280x720, 30 fps', 'x.avi', 1);
+    assert.strictEqual(probe.hasVideo, true);
+    assert.strictEqual(probe.videoIndex, 0);
+  });
+});
+
+describe('compressor helpers: size targets and previews', () => {
+  test('a tight target lowers the audio before giving up on the size', () => {
+    const long = { ...PROBE, duration: 600 };
+    const resolved = helpers.resolveOptions({ presetId: 'discord' }, { probe: long });
+    assert.ok(resolved.options.audio.bitrateKbps < 96, String(resolved.options.audio.bitrateKbps));
+    assert.ok(resolved.notes.some((n) => /audio is lowered/.test(n)));
+    assert.ok(!resolved.warnings.some((w) => /too small/.test(w)), resolved.warnings.join('|'));
+    assert.strictEqual(helpers.estimate({ probe: long, options: { presetId: 'discord' } }).estimatedBytes, 10 * helpers.MB);
+  });
+
+  test('a trimmed convert only estimate covers the kept part', () => {
+    const est = helpers.estimate({ probe: PROBE, options: { mode: 'remux', trim: { start: 50, end: 60 } } });
+    assert.strictEqual(est.estimatedBytes, Math.round((PROBE.size / 6) * 0.99));
+  });
+
+  const planFor = (options, probe = PROBE) => helpers.buildPreviewPlan({
+    probe, options: helpers.resolveOptions(options, { probe }).options, start: 5, end: 15
+  });
+
+  test('a size-mode sample uses the bitrate of the finished file', () => {
+    const plan = planFor({ mode: 'size', targetSizeMB: 40 });
+    const full = helpers.computeTargetBitrates({ targetBytes: 40 * helpers.MB, effectiveDuration: 60, audioKbps: 128 });
+    assert.strictEqual(plan.videoKbps, full.videoKbps);
+    assert.deepStrictEqual(plan.options.trim, { start: 5, end: 15 });
+  });
+
+  test('convert only samples follow the source codec', () => {
+    assert.strictEqual(planFor({ mode: 'remux' }, { ...PROBE, vcodec: 'vp8', audioTracks: [{ index: 0, codec: 'vorbis' }] }).options.container, 'webm');
+    assert.strictEqual(planFor({ mode: 'remux', container: 'mkv' }).options.container, 'mp4');
+    assert.strictEqual(planFor({ mode: 'remux' }, { ...PROBE, vcodec: 'prores' }).options.container, 'mkv');
+    const trueHd = planFor({ mode: 'remux', container: 'mkv' }, { ...PROBE, audioTracks: [{ index: 0, codec: 'truehd', channels: 6 }] });
+    assert.strictEqual(trueHd.options.audio.mode, 'encode');
+    assert.strictEqual(trueHd.options.audio.codec, 'aac');
+  });
+});
+
+describe('compressor helpers: progress reader', () => {
+  test('a chunk that ends inside a number never reports a wrong position', () => {
+    const seen = [];
+    const read = helpers.createProgressReader((block) => seen.push(block.outTime));
+    read('out_time_us=1000000\nprogress=continue\nout_time_us=12');
+    read(Buffer.from('000000\nprogress=cont'));
+    read('inue\n');
+    read('out_time_us=13000000\nprogress=end\n');
+    assert.deepStrictEqual(seen, [1, 12, 13]);
+  });
+});
+
+describe('compressor helpers: estimates match real encodes (ffmpeg)', () => {
+  const ffmpegOk = spawnSync('ffmpeg', ['-version'], { encoding: 'utf8' }).status === 0;
+  const skip = ffmpegOk ? false : 'ffmpeg is not installed';
+  const ff = (args) => spawnSync('ffmpeg', ['-hide_banner', ...args], { encoding: 'utf8' });
+
+  function withClips(fn) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-dlp-gui-compress-size-'));
+    try {
+      const probeOf = (file) => helpers.parseProbeOutput(ff(['-i', file]).stderr, file, fs.statSync(file).size);
+      const clip = (name, args) => {
+        const file = path.join(dir, name);
+        const run = ff(['-y', '-loglevel', 'error', ...args, file]);
+        assert.strictEqual(run.status, 0, `could not build ${name}: ${run.stderr}`);
+        return file;
+      };
+      const convert = (input, options) => {
+        const probe = probeOf(input);
+        const capabilities = { codecs: { h264: [{ name: 'libx264' }], vp9: [{ name: 'libvpx-vp9' }] } };
+        const resolved = helpers.resolveOptions({ speed: 'fast', quality: 10, ...options }, { probe, capabilities });
+        const out = path.join(dir, `out-${Math.random().toString(36).slice(2)}${helpers.CONTAINER_EXT[resolved.options.container]}`);
+        const run = spawnSync('ffmpeg', helpers.buildFfmpegArgs({ inputPath: input, outputPath: out, options: resolved.options, probe, encoder: resolved.encoder }), { encoding: 'utf8' });
+        assert.strictEqual(run.status, 0, `${JSON.stringify(options)} failed: ${String(run.stderr).slice(-600)}`);
+        return { estimate: helpers.estimate({ probe, options, capabilities }), result: probeOf(out) };
+      };
+      fn({ dir, clip, convert });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test('picture size', { skip }, () => withClips(({ clip, convert }) => {
+    const x264 = ['-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p'];
+    const wide = clip('wide.mp4', ['-f', 'lavfi', '-i', 'testsrc2=size=854x480:rate=10:duration=0.5', ...x264]);
+    const tall = clip('tall.mp4', ['-f', 'lavfi', '-i', 'testsrc2=size=480x854:rate=10:duration=0.5', ...x264]);
+    const cases = [{}, { maxHeight: 360 }, { rotate: 90 }, { rotate: 90, maxHeight: 360 }, { rotate: 180, maxHeight: 360 },
+      { crop: { top: 60, bottom: 61 } }, { crop: { top: 60, bottom: 60 }, maxHeight: 360, rotate: 270 }];
+    for (const input of [wide, tall]) {
+      for (const options of cases) {
+        const { estimate, result } = convert(input, options);
+        assert.strictEqual(`${result.width}x${result.height}`, `${estimate.outputWidth}x${estimate.outputHeight}`,
+          `${path.basename(input)} ${JSON.stringify(options)}`);
+      }
+    }
+  }));
+
+  test('tracks', { skip }, () => withClips(({ dir, clip, convert }) => {
+    const srt = path.join(dir, 's.srt');
+    fs.writeFileSync(srt, '1\n00:00:00,000 --> 00:00:00,400\nHello\n');
+    const input = clip('multi.mp4', ['-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=10:duration=0.5', '-f', 'lavfi', '-i', 'sine=duration=0.5', '-i', srt,
+      '-map', '0:v', '-map', '1:a', '-map', '1:a', '-map', '2:s', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-c:a:0', 'aac', '-c:a:1', 'libopus', '-c:s', 'mov_text']);
+    for (const container of ['mkv', 'mp4', 'mov']) {
+      const { result } = convert(input, { mode: 'remux', container });
+      assert.strictEqual(result.audioTracks.length, 2, `${container} audio`);
+      assert.strictEqual(result.subtitleTracks.length, 1, `${container} subtitles`);
+    }
+    const mono = convert(input, { container: 'webm', audio: { bitrateKbps: 320, channels: 1 } });
+    assert.strictEqual(mono.result.audioTracks[0].codec, 'opus');
+  }));
 });
