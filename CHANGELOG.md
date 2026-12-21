@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-21
+
 ### Added
 - Add a **Clear List** button to Recents. It empties the list only; the files stay.
 - The download-complete card says **Already Downloaded** when yt-dlp found the file on disk and saved nothing new.
@@ -30,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Video Divider**: a second cut of the same video no longer overwrites the first; precise cuts far into a long video start right away; the "imported" message stays visible.
 - **Compress**
   - The estimate, summary and bitrate follow crop and rotation, and a trimmed Convert only estimate covers the kept part.
-  - Previews use the bitrate of the finished file in size mode, and work for VP8, ProRes and TrueHD sources in Convert only.
+  - Previews use the bitrate of the finished file in size mode, and no longer fail for VP8, ProRes and TrueHD sources in Convert only.
   - Fix jobs that failed on mono Opus above 256 kbps, on MP4 subtitles copied to MKV, and on a crop larger than the picture.
   - A cover image stored before the video is no longer compressed instead of it.
   - Reopening Compare quickly no longer shows the previous pair.
