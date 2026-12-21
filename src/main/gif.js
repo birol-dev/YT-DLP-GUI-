@@ -44,10 +44,9 @@ ipcMain.handle('convert-video-to-gif', async (event, payload) => {
       return result;
     }
     const outputPath = getGifOutputPath(inputPath);
-    let scaleWidth = width;
-    if (width === 'Original' || !width) {
-      scaleWidth = 'iw';
-    }
+    // Never upscale: a wider GIF than the source is only a bigger file.
+    const maxWidth = parseInt(width, 10);
+    const scaleWidth = maxWidth > 0 ? `'min(iw,${maxWidth})'` : 'iw';
     
     const ffmpegPath = ctx.getFfmpegPath();
     const args = [
@@ -73,7 +72,7 @@ ipcMain.handle('convert-video-to-gif', async (event, payload) => {
       
       proc.stderr.on('data', (data) => {
         const text = data.toString();
-        stderr += text;
+        stderr = (stderr + text).slice(-8000);
         
         const progress = ctx.parseFfmpegProgress(text, duration);
         if (progress !== null) {

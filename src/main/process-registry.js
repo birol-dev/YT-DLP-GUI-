@@ -36,6 +36,10 @@ function registerProcess(proc, meta = {}) {
   if (isYtDlp) {
     activeYtDlpProcesses.add(proc);
   }
+  // Without this a character that is split over two chunks turns into "\ufffd".
+  for (const stream of [proc.stdout, proc.stderr]) {
+    if (stream && typeof stream.setEncoding === 'function') stream.setEncoding('utf8');
+  }
   const cleanUp = () => {
     activeProcesses.delete(proc);
     activeYtDlpProcesses.delete(proc);

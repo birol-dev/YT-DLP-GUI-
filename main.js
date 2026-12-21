@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, protocol } = require('electron');
+const { app, BrowserWindow, protocol, shell } = require('electron');
 const path = require('path');
 const ctx = require('./src/main/ctx');
 
@@ -25,6 +25,8 @@ function createWindow() {
   const win = new BrowserWindow({
     width: 950,
     height: 700,
+    minWidth: 760,
+    minHeight: 480,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: false,
@@ -32,6 +34,16 @@ function createWindow() {
     },
     autoHideMenuBar: true,
     backgroundColor: '#121212'
+  });
+
+  // Links in the app ("get your key at acoustid.org") belong in the user's browser, and nothing may
+  // replace the app's own page, which has access to the preload API.
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  win.webContents.on('will-navigate', (event, url) => {
+    if (url !== win.webContents.getURL()) event.preventDefault();
   });
 
   win.loadFile('index.html');
@@ -80,7 +92,19 @@ protocol.registerSchemesAsPrivileged([
   }
 ]);
 
+// Two copies would overwrite each other's settings and both compress what lands in the watch folder.
+const isFirstInstance = app.requestSingleInstanceLock();
+if (!isFirstInstance) app.exit(0); // not quit(): the quit handlers would clean up files the first copy is using
+
+app.on('second-instance', () => {
+  const [win] = BrowserWindow.getAllWindows();
+  if (!win) return;
+  if (win.isMinimized()) win.restore();
+  win.focus();
+});
+
 app.whenReady().then(() => {
+  if (!isFirstInstance) return;
   ctx.initSettings();
 
   ctx.registerClipperPreviewHeaders();

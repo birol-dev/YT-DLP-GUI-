@@ -6,18 +6,12 @@ const fs = require('fs');
 const https = require('https');
 const os = require('os');
 const ctx = require('./ctx');
+const { isTemporaryDownloadPath, createOutputTracker } = require('./ytdlp-output');
 
 function safeSend(win, channel, payload) {
   if (win && !win.isDestroyed()) {
     try { win.webContents.send(channel, payload); } catch (e) {}
   }
-}
-
-function isTemporaryDownloadPath(filePath) {
-  const normalized = filePath.trim().replace(/^"|"$/g, '');
-  return normalized.endsWith('.part') ||
-    normalized.endsWith('.ytdl') ||
-    /\.f\d+\.[^.]+$/.test(normalized);
 }
 
 function findNewestCompletedFile(dirPath, startedAtMs) {
@@ -102,15 +96,16 @@ async function buildVideoDownloadArgs({ url, quality, outPath }) {
   let formatStr = '';
   let mergeFormat = '';
 
+  // The fallbacks honour the chosen quality too; "<=?" also accepts formats with no known height.
   if (videoFormat === 'webm') {
-    formatStr = `bestvideo[ext=webm][height<=${quality}]+bestaudio[ext=webm]/best[ext=webm]/best`;
+    formatStr = `bestvideo[ext=webm][height<=${quality}]+bestaudio[ext=webm]/best[ext=webm][height<=?${quality}]/best[height<=?${quality}]/best`;
     mergeFormat = 'webm';
   } else if (videoFormat === 'mkv') {
-    formatStr = `bestvideo[height<=${quality}]+bestaudio/best`;
+    formatStr = `bestvideo[height<=${quality}]+bestaudio/best[height<=?${quality}]/best`;
     mergeFormat = 'mkv';
   } else {
     // Default: mp4 (H.264 + M4A) for After Effects/Premiere Pro compatibility
-    formatStr = `bestvideo[vcodec^=avc1][height<=${quality}]+bestaudio[ext=m4a]/best[ext=mp4]/best`;
+    formatStr = `bestvideo[vcodec^=avc1][height<=${quality}]+bestaudio[ext=m4a]/best[ext=mp4][height<=?${quality}]/best[height<=?${quality}]/best`;
     mergeFormat = 'mp4';
   }
   
@@ -125,7 +120,7 @@ async function buildVideoDownloadArgs({ url, quality, outPath }) {
     args.push('--ffmpeg-location', ctx.localBinDir);
   }
 
-  args.push(url);
+  args.push('--', url);
   return await ctx.appendYtDlpCookieArgs(args);
 }
 
@@ -148,6 +143,7 @@ ipcMain.handle('probe-playlist', async (_event, url) => {
     '--flat-playlist',
     '--dump-single-json',
     '--no-warnings',
+    '--',
     url
   ]);
 
@@ -197,6 +193,7 @@ ipcMain.on('download-video', async (event, { url, quality }) => {
   const ytProcess = spawn(ytDlpPath, args);
   ctx.registerYtDlpProcess(ytProcess);
   const throttledProgress = ctx.createThrottledProgressSender(win, 'download-progress', 50);
+  const output = createOutputTracker();
   let finalPath = '';
 
   ytProcess.on('error', (err) => {
@@ -206,29 +203,15 @@ ipcMain.on('download-video', async (event, { url, quality }) => {
   ytProcess.stdout.on('data', (data) => {
     const text = data.toString();
     throttledProgress.push(text);
-    const lines = text.split('\n');
-    for (const line of lines) {
-      const destMatch = line.match(/Destination:\s*(.+)/);
-      if (destMatch) {
-        const filePath = destMatch[1].trim();
-        if (!filePath.endsWith('.part') && 
-            !filePath.endsWith('.ytdl') && 
-            !/\.f\d+\.[^.]+$/.test(filePath)) {
-          finalPath = filePath;
-        }
-      }
-      const mergeMatch = line.match(/Merging formats into "(.+)"/);
-      if (mergeMatch) finalPath = mergeMatch[1].trim();
-      const existMatch = line.match(/\[download\]\s+(.+)\s+has already been downloaded/);
-      if (existMatch) finalPath = existMatch[1].trim();
-    }
+    output.push(text);
   });
   ytProcess.stderr.on('data', (data) => throttledProgress.push(data.toString()));
   ytProcess.on('close', (code, signal) => {
     throttledProgress.flush();
     if (code === 0) {
-      finalPath = resolveFinalDownloadPath(finalPath, videoDir, downloadStartedAt);
-      safeSend(win, 'download-complete', { type: 'video', url, status: 'Success', filePath: finalPath });
+      const finished = output.end();
+      finalPath = resolveFinalDownloadPath(finished.filePath, videoDir, downloadStartedAt);
+      safeSend(win, 'download-complete', { type: 'video', url, status: 'Success', filePath: finalPath, alreadyExisted: finished.existed });
       if (ctx.settings.autoOpenFolder && finalPath) {
         ctx.openFolderOrRevealItem(finalPath);
       }
@@ -271,7 +254,7 @@ ipcMain.on('download-audio', async (event, { url }) => {
     args.push('--ffmpeg-location', ctx.localBinDir);
   }
 
-  args.push(url);
+  args.push('--', url);
   const finalArgs = await ctx.appendYtDlpCookieArgs(args);
 
   safeSend(win, 'download-status', `[AUDIO] Starting extraction to ${audioFormat.toUpperCase()} format for ${url}...`);
@@ -281,6 +264,7 @@ ipcMain.on('download-audio', async (event, { url }) => {
   const ytProcess = spawn(ytDlpPath, finalArgs);
   ctx.registerYtDlpProcess(ytProcess);
   const throttledProgress = ctx.createThrottledProgressSender(win, 'download-progress', 50);
+  const output = createOutputTracker();
   let finalPath = '';
 
   ytProcess.on('error', (err) => {
@@ -290,29 +274,15 @@ ipcMain.on('download-audio', async (event, { url }) => {
   ytProcess.stdout.on('data', (data) => {
     const text = data.toString();
     throttledProgress.push(text);
-    const lines = text.split('\n');
-    for (const line of lines) {
-      const destMatch = line.match(/Destination:\s*(.+)/);
-      if (destMatch) {
-        const filePath = destMatch[1].trim();
-        if (!filePath.endsWith('.part') && 
-            !filePath.endsWith('.ytdl') && 
-            !/\.f\d+\.[^.]+$/.test(filePath)) {
-          finalPath = filePath;
-        }
-      }
-      const mergeMatch = line.match(/Merging formats into "(.+)"/);
-      if (mergeMatch) finalPath = mergeMatch[1].trim();
-      const existMatch = line.match(/\[download\]\s+(.+)\s+has already been downloaded/);
-      if (existMatch) finalPath = existMatch[1].trim();
-    }
+    output.push(text);
   });
   ytProcess.stderr.on('data', (data) => throttledProgress.push(data.toString()));
   ytProcess.on('close', (code, signal) => {
     throttledProgress.flush();
     if (code === 0) {
-      finalPath = resolveFinalDownloadPath(finalPath, audioDir, downloadStartedAt);
-      safeSend(win, 'download-complete', { type: 'audio', url, status: 'Success', filePath: finalPath });
+      const finished = output.end();
+      finalPath = resolveFinalDownloadPath(finished.filePath, audioDir, downloadStartedAt);
+      safeSend(win, 'download-complete', { type: 'audio', url, status: 'Success', filePath: finalPath, alreadyExisted: finished.existed });
       if (ctx.settings.autoOpenFolder && finalPath) {
         ctx.openFolderOrRevealItem(finalPath);
       }
@@ -358,7 +328,7 @@ ipcMain.on('download-subtitles', async (event, { url, lang }) => {
     args.push('--ffmpeg-location', ctx.localBinDir);
   }
 
-  args.push(url);
+  args.push('--', url);
   const finalArgs = await ctx.appendYtDlpCookieArgs(args);
 
   safeSend(win, 'download-status', `[SUBS] Starting download for ${url}...`);
@@ -368,6 +338,7 @@ ipcMain.on('download-subtitles', async (event, { url, lang }) => {
   const ytProcess = spawn(ytDlpPath, finalArgs);
   ctx.registerYtDlpProcess(ytProcess);
   const throttledProgress = ctx.createThrottledProgressSender(win, 'download-progress', 50);
+  const output = createOutputTracker();
   let finalPath = '';
 
   ytProcess.on('error', (err) => {
@@ -377,18 +348,12 @@ ipcMain.on('download-subtitles', async (event, { url, lang }) => {
   ytProcess.stdout.on('data', (data) => {
     const text = data.toString();
     throttledProgress.push(text);
-    const lines = text.split('\n');
-    for (const line of lines) {
-      const subMatch = line.match(/Writing video subtitles to:\s*(.+)/);
-      if (subMatch) finalPath = subMatch[1].trim();
-      const existMatch = line.match(/\[download\]\s+(.+)\s+has already been downloaded/);
-      if (existMatch) finalPath = existMatch[1].trim();
-    }
+    output.push(text);
   });
   ytProcess.stderr.on('data', (data) => throttledProgress.push(data.toString()));
   ytProcess.on('close', (code, signal) => {
     throttledProgress.flush();
-    finalPath = resolveFinalDownloadPath(finalPath, subsDir, downloadStartedAt);
+    finalPath = resolveFinalDownloadPath(output.end().filePath, subsDir, downloadStartedAt);
     const hasSubtitleFile = !!(finalPath && fs.existsSync(finalPath));
     if (code === 0 || hasSubtitleFile) {
       safeSend(win, 'download-complete', { type: 'subtitles', url, status: 'Success', filePath: finalPath });
@@ -399,6 +364,10 @@ ipcMain.on('download-subtitles', async (event, { url, lang }) => {
     else reportAbnormalDownloadExit(win, ytProcess, code, signal, '[SUBS]', `[SUBS] Download failed with code ${code}`);
   });
 });
+
+// Every post of an account has the same title ("Video by <user>"). Without the id a second download
+// finds the first file, reports "already downloaded" and hands back the wrong video.
+const INSTAGRAM_FILE_NAME = '%(title).120B [%(id)s].%(ext)s';
 
 ipcMain.on('download-instagram', async (event, { url, format }) => {
   const win = BrowserWindow.fromWebContents(event.sender);
@@ -417,7 +386,7 @@ ipcMain.on('download-instagram', async (event, { url, format }) => {
     subFolder = 'ig-audios';
     const audioDir = path.join(baseDir, subFolder);
     if (!fs.existsSync(audioDir)) fs.mkdirSync(audioDir, { recursive: true });
-    outPath = path.join(audioDir, '%(title)s.%(ext)s');
+    outPath = path.join(audioDir, INSTAGRAM_FILE_NAME);
     
     const audioFormat = ctx.settings.audioFormat || 'mp3';
     args = [
@@ -432,7 +401,7 @@ ipcMain.on('download-instagram', async (event, { url, format }) => {
     subFolder = 'ig-videos';
     const videoDir = path.join(baseDir, subFolder);
     if (!fs.existsSync(videoDir)) fs.mkdirSync(videoDir, { recursive: true });
-    outPath = path.join(videoDir, '%(title)s.%(ext)s');
+    outPath = path.join(videoDir, INSTAGRAM_FILE_NAME);
     
     const videoFormat = ctx.settings.videoFormat || 'mp4';
     let formatStr = '';
@@ -465,7 +434,7 @@ ipcMain.on('download-instagram', async (event, { url, format }) => {
     args.push('--ffmpeg-location', ctx.localBinDir);
   }
   
-  args.push(url);
+  args.push('--', url);
   const finalArgs = await ctx.appendYtDlpCookieArgs(args);
   
   const label = format === 'audio' ? 'AUDIO' : 'VIDEO';
@@ -476,6 +445,7 @@ ipcMain.on('download-instagram', async (event, { url, format }) => {
   const ytProcess = spawn(ytDlpPath, finalArgs);
   ctx.registerYtDlpProcess(ytProcess);
   const throttledProgress = ctx.createThrottledProgressSender(win, 'download-progress', 50);
+  const output = createOutputTracker();
   let finalPath = '';
   let stderrOutput = '';
 
@@ -487,22 +457,7 @@ ipcMain.on('download-instagram', async (event, { url, format }) => {
   ytProcess.stdout.on('data', (data) => {
     const text = data.toString();
     throttledProgress.push(text);
-    const lines = text.split('\n');
-    for (const line of lines) {
-      const destMatch = line.match(/Destination:\s*(.+)/);
-      if (destMatch) {
-        const filePath = destMatch[1].trim();
-        if (!filePath.endsWith('.part') && 
-            !filePath.endsWith('.ytdl') && 
-            !/\.f\d+\.[^.]+$/.test(filePath)) {
-          finalPath = filePath;
-        }
-      }
-      const mergeMatch = line.match(/Merging formats into "(.+)"/);
-      if (mergeMatch) finalPath = mergeMatch[1].trim();
-      const existMatch = line.match(/\[download\]\s+(.+)\s+has already been downloaded/);
-      if (existMatch) finalPath = existMatch[1].trim();
-    }
+    output.push(text);
   });
   ytProcess.stderr.on('data', (data) => {
     const text = data.toString();
@@ -513,8 +468,9 @@ ipcMain.on('download-instagram', async (event, { url, format }) => {
     throttledProgress.flush();
     if (code === 0) {
       const type = format === 'audio' ? 'ig-audio' : 'ig-video';
-      finalPath = resolveFinalDownloadPath(finalPath, path.join(baseDir, subFolder), downloadStartedAt);
-      safeSend(win, 'download-complete', { type, url, status: 'Success', filePath: finalPath });
+      const finished = output.end();
+      finalPath = resolveFinalDownloadPath(finished.filePath, path.join(baseDir, subFolder), downloadStartedAt);
+      safeSend(win, 'download-complete', { type, url, status: 'Success', filePath: finalPath, alreadyExisted: finished.existed });
       if (ctx.settings.autoOpenFolder && finalPath) {
         ctx.openFolderOrRevealItem(finalPath);
       }

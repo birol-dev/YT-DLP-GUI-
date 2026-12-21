@@ -69,6 +69,24 @@ function initSettings() {
     }
   } catch (err) {
     console.error('Failed to load settings:', err);
+    // The next save writes the defaults over this file, so keep the unreadable one for recovery.
+    try {
+      fs.copyFileSync(settingsFilePath, `${settingsFilePath}.damaged`);
+    } catch (e) { /* it could not even be read */ }
+  }
+}
+
+// Written to a side file and swapped in, so a crash halfway never leaves half a settings.json.
+function writeSettingsFile() {
+  const data = JSON.stringify(settings, null, 2);
+  const sidePath = `${settingsFilePath}.tmp`;
+  try {
+    fs.writeFileSync(sidePath, data, 'utf8');
+    fs.renameSync(sidePath, settingsFilePath);
+  } catch (err) {
+    // The swap can be refused while a virus scanner holds the file; a plain write still saves.
+    fs.writeFileSync(settingsFilePath, data, 'utf8');
+    try { fs.unlinkSync(sidePath); } catch (e) { /* never created */ }
   }
 }
 
@@ -81,8 +99,7 @@ async function flushSettingsToDisk() {
   }
   if (!settingsFilePath) return;
   try {
-    const data = JSON.stringify(settings, null, 2);
-    await fs.promises.writeFile(settingsFilePath, data, 'utf8');
+    writeSettingsFile();
   } catch (err) {
     console.error('Failed to write settings to disk:', err);
   }
@@ -95,8 +112,10 @@ function flushSettingsSync() {
   }
   if (!settingsFilePath) return;
   try {
-    fs.writeFileSync(settingsFilePath, JSON.stringify(settings, null, 2), 'utf8');
-  } catch (e) {}
+    writeSettingsFile();
+  } catch (err) {
+    console.error('Failed to write settings to disk:', err);
+  }
 }
 
 function saveSettingsInternal(newSettings) {

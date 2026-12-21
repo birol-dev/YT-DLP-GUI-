@@ -1,6 +1,7 @@
 const { app, BrowserWindow, WebContentsView, ipcMain, shell, dialog, protocol, net, nativeImage, session, clipboard } = require('electron');
 const path = require('path');
-const { spawn, exec, spawnSync } = require('child_process');
+const { spawn, execFile } = require('child_process');
+const { pipeline } = require('stream');
 const { pathToFileURL } = require('url');
 const fs = require('fs');
 const https = require('https');
@@ -116,48 +117,58 @@ function getDependencyUrls() {
 
 function downloadFile(url, destPath, win, itemName, onProgress) {
   return new Promise((resolve, reject) => {
-    const dir = path.dirname(destPath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
 
-    let file = fs.createWriteStream(destPath);
-    let redirectsCount = 0;
-
-    const executeDownload = (currentUrl) => {
-      let isSettled = false;
-      const finishWithError = (err) => {
-        if (isSettled) return;
-        isSettled = true;
-        try { file.close(); } catch (e) {}
-        try { if (fs.existsSync(destPath)) fs.unlinkSync(destPath); } catch (e) {}
+    let settled = false;
+    let file = null;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      const discard = () => {
+        try { fs.unlinkSync(destPath); } catch (e) { /* nothing was written */ }
         reject(err);
       };
+      if (file && !file.closed) {
+        file.once('close', discard);
+        file.destroy();
+      } else {
+        discard();
+      }
+    };
 
+    const start = (currentUrl, redirects) => {
       const options = {
         headers: {
           'User-Agent': ctx.BROWSER_USER_AGENT || 'YT-DLP-GUI',
           'Accept': '*/*'
         }
       };
+      let timeoutError = null;
 
       const request = https.get(currentUrl, options, (response) => {
         if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location) {
-          redirectsCount++;
-          if (redirectsCount > 10) {
-            return finishWithError(new Error('Too many redirects while downloading dependency.'));
+          response.resume();
+          if (redirects >= 10) {
+            fail(new Error('Too many redirects while downloading dependency.'));
+            return;
           }
-          try { file.close(); } catch (e) {}
-          file = fs.createWriteStream(destPath);
-          return executeDownload(response.headers.location);
+          try {
+            start(new URL(response.headers.location, currentUrl).href, redirects + 1);
+          } catch (err) {
+            fail(err);
+          }
+          return;
         }
 
         if (response.statusCode !== 200) {
-          return finishWithError(new Error(`Server returned status code ${response.statusCode}`));
+          response.resume();
+          fail(new Error(`Server returned status code ${response.statusCode}`));
+          return;
         }
 
         const totalBytes = parseInt(response.headers['content-length'], 10) || 0;
         let downloadedBytes = 0;
+        file = fs.createWriteStream(destPath);
 
         response.on('data', (chunk) => {
           downloadedBytes += chunk.length;
@@ -183,55 +194,74 @@ function downloadFile(url, destPath, win, itemName, onProgress) {
           }
         });
 
-        response.pipe(file);
-
-        file.on('finish', () => {
-          if (isSettled) return;
-          isSettled = true;
-          file.close(() => {
+        // pipeline (unlike pipe) also reports a connection that drops halfway; without it the setup
+        // window would wait forever for the rest of the file.
+        pipeline(response, file, (err) => {
+          if (err) {
+            fail(timeoutError || new Error(`The download was interrupted (${err.message}).`));
+          } else if (totalBytes > 0 && downloadedBytes !== totalBytes) {
+            fail(new Error(`The download is incomplete (${downloadedBytes} of ${totalBytes} bytes).`));
+          } else if (!settled) {
+            settled = true;
             resolve();
-          });
+          }
         });
       });
 
       request.setTimeout(60000, () => {
-        request.destroy(new Error('Download timed out after 60s of inactivity.'));
+        timeoutError = new Error('Download timed out after 60s of inactivity.');
+        request.destroy(timeoutError);
       });
-
-      request.on('error', (err) => {
-        finishWithError(err);
-      });
-
-      file.on('error', (err) => {
-        finishWithError(err);
-      });
+      request.on('error', fail);
     };
 
-    executeDownload(url);
+    start(url, 0);
   });
 }
 
-function extractZip(zipPath, destDir) {
+function extractZip(archivePath, destDir) {
+  let command;
+  let args;
+  if (!archivePath.endsWith('.zip')) {
+    command = 'tar';
+    args = ['-xzf', archivePath, '-C', destDir];
+  } else if (process.platform === 'win32') {
+    // Inside single quotes PowerShell only needs the quote itself doubled (C:\Users\O'Brien).
+    const quote = (value) => `'${value.replace(/'/g, "''")}'`;
+    command = 'powershell.exe';
+    args = ['-NoProfile', '-NonInteractive', '-Command',
+      `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; Expand-Archive -LiteralPath ${quote(archivePath)} -DestinationPath ${quote(destDir)} -Force`];
+  } else {
+    command = 'unzip';
+    args = ['-o', archivePath, '-d', destDir];
+  }
   return new Promise((resolve, reject) => {
-    let cmd = '';
-    if (zipPath.endsWith('.zip')) {
-      if (process.platform === 'win32') {
-        cmd = `powershell.exe -NoProfile -Command "Expand-Archive -Path '${zipPath}' -DestinationPath '${destDir}' -Force"`;
-      } else {
-        cmd = `unzip -o "${zipPath}" -d "${destDir}"`;
-      }
-    } else {
-      cmd = `tar -xzf "${zipPath}" -C "${destDir}"`;
-    }
-
-    exec(cmd, (error, stdout, stderr) => {
-      if (error) {
-        reject(error);
-      } else {
-        resolve();
-      }
+    execFile(command, args, { windowsHide: true }, (error) => {
+      if (error) reject(error);
+      else resolve();
     });
   });
+}
+
+// Windows cannot overwrite an ffmpeg.exe that is encoding (Expand-Archive leaves the old file and
+// may not even complain), but it can be renamed. So unpack next to it and swap the file in.
+async function installFfmpegArchive(zipPath) {
+  const unpackDir = path.join(ctx.localBinDir, `ffmpeg_unpack_${Date.now()}`);
+  try {
+    fs.mkdirSync(unpackDir, { recursive: true });
+    await extractZip(zipPath, unpackDir);
+    const unpacked = path.join(unpackDir, path.basename(ctx.localFfmpeg));
+    if (!fs.existsSync(unpacked)) throw new Error('The FFmpeg archive does not contain FFmpeg.');
+    await ctx.replaceLocalBinary(unpacked, ctx.localFfmpeg, { minSizeBytes: 1000000, killHolders: false });
+  } finally {
+    for (const leftover of [unpackDir, zipPath]) {
+      try {
+        fs.rmSync(leftover, { recursive: true, force: true });
+      } catch (e) {
+        console.error('Failed to clean up', leftover, e.message);
+      }
+    }
+  }
 }
 
 function makeExecutable(filePath) {
@@ -245,7 +275,10 @@ function makeExecutable(filePath) {
 }
 
 async function setupDependencies(win) {
-  win.webContents.send('dependency-status', { type: 'checking' });
+  const notify = (payload) => {
+    if (win && !win.isDestroyed()) win.webContents.send('dependency-status', payload);
+  };
+  notify({ type: 'checking' });
 
   try {
     const deps = await checkDependencies();
@@ -255,7 +288,7 @@ async function setupDependencies(win) {
     const needFfmpeg = !deps.ffmpeg.available;
     const needFpcalc = !deps.fpcalc.available;
 
-    win.webContents.send('dependency-status', {
+    notify({
       type: 'init',
       needYtDlp,
       needFfmpeg,
@@ -263,9 +296,9 @@ async function setupDependencies(win) {
     });
 
     if (!needYtDlp && !needFfmpeg && !needFpcalc) {
-      win.webContents.send('dependency-status', { type: 'all-ready' });
+      notify({ type: 'all-ready' });
       ctx.saveSettingsInternal({ firstRunComplete: true });
-      ctx.checkAndUpdateAllDependencies(win, { silent: false });
+      if (ctx.settings.autoUpdateDependencies !== false) ctx.checkAndUpdateAllDependencies(win, { silent: false });
       return;
     }
 
@@ -274,7 +307,7 @@ async function setupDependencies(win) {
     }
 
     if (needYtDlp) {
-      win.webContents.send('dependency-status', { type: 'download-start', item: 'yt-dlp' });
+      notify({ type: 'download-start', item: 'yt-dlp' });
       const tempPath = path.join(ctx.localBinDir, `yt-dlp.tmp_${Date.now()}`);
       await downloadFile(urls.ytDlp, tempPath, win, 'yt-dlp');
       await ctx.replaceLocalBinary(tempPath, ctx.localYtDlp, { minSizeBytes: 1000000 });
@@ -286,34 +319,26 @@ async function setupDependencies(win) {
         ytDlpInstalledVersion: version
       });
 
-      win.webContents.send('dependency-status', { type: 'download-complete', item: 'yt-dlp' });
+      notify({ type: 'download-complete', item: 'yt-dlp' });
     }
 
     if (needFfmpeg) {
-      win.webContents.send('dependency-status', { type: 'download-start', item: 'ffmpeg' });
+      notify({ type: 'download-start', item: 'ffmpeg' });
       const zipPath = path.join(ctx.localBinDir, 'ffmpeg.zip');
       await downloadFile(urls.ffmpeg, zipPath, win, 'ffmpeg');
 
-      win.webContents.send('dependency-status', { type: 'extracting', item: 'ffmpeg' });
-      await extractZip(zipPath, ctx.localBinDir);
-
-      try {
-        fs.unlinkSync(zipPath);
-      } catch (e) {
-        console.error('Failed to delete ffmpeg.zip:', e);
-      }
-
-      makeExecutable(ctx.localFfmpeg);
-      win.webContents.send('dependency-status', { type: 'download-complete', item: 'ffmpeg' });
+      notify({ type: 'extracting', item: 'ffmpeg' });
+      await installFfmpegArchive(zipPath);
+      notify({ type: 'download-complete', item: 'ffmpeg' });
     }
 
     if (needFpcalc) {
-      win.webContents.send('dependency-status', { type: 'download-start', item: 'fpcalc' });
+      notify({ type: 'download-start', item: 'fpcalc' });
       const ext = process.platform === 'win32' ? '.zip' : '.tar.gz';
       const archivePath = path.join(ctx.localBinDir, 'fpcalc' + ext);
       await downloadFile(urls.fpcalc, archivePath, win, 'fpcalc');
 
-      win.webContents.send('dependency-status', { type: 'extracting', item: 'fpcalc' });
+      notify({ type: 'extracting', item: 'fpcalc' });
       await extractZip(archivePath, ctx.localBinDir);
 
       try {
@@ -390,16 +415,16 @@ async function setupDependencies(win) {
       }
 
       makeExecutable(ctx.localFpcalc);
-      win.webContents.send('dependency-status', { type: 'download-complete', item: 'fpcalc' });
+      notify({ type: 'download-complete', item: 'fpcalc' });
     }
 
-    win.webContents.send('dependency-status', { type: 'all-ready' });
+    notify({ type: 'all-ready' });
     ctx.saveSettingsInternal({ firstRunComplete: true });
-    ctx.checkAndUpdateAllDependencies(win, { silent: false });
+    if (ctx.settings.autoUpdateDependencies !== false) ctx.checkAndUpdateAllDependencies(win, { silent: false });
 
   } catch (error) {
     console.error('Dependency setup failed:', error);
-    win.webContents.send('dependency-status', {
+    notify({
       type: 'error',
       message: error.message || 'Unknown error occurred during setup'
     });
@@ -534,15 +559,7 @@ async function updateFfmpeg(win, { onProgress, silent = false } = {}) {
       });
     }
 
-    await extractZip(zipPath, ctx.localBinDir);
-
-    try {
-      if (fs.existsSync(zipPath)) fs.unlinkSync(zipPath);
-    } catch (e) {
-      console.error('Failed to cleanup ffmpeg zip:', e);
-    }
-
-    makeExecutable(ctx.localFfmpeg);
+    await installFfmpegArchive(zipPath);
 
     const info = await getFfmpegVersionInfo();
     if (info.available) {
@@ -895,6 +912,7 @@ ctx.fetchLatestReleaseTag = fetchLatestReleaseTag;
 ctx.getFfmpegVersionInfo = getFfmpegVersionInfo;
 ctx.downloadFile = downloadFile;
 ctx.extractZip = extractZip;
+ctx.installFfmpegArchive = installFfmpegArchive;
 ctx.makeExecutable = makeExecutable;
 ctx.setupDependencies = setupDependencies;
 ctx.updateFfmpeg = updateFfmpeg;
@@ -914,6 +932,7 @@ module.exports = {
   getFfmpegVersionInfo,
   downloadFile,
   extractZip,
+  installFfmpegArchive,
   makeExecutable,
   setupDependencies,
   updateFfmpeg,

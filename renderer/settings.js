@@ -1066,6 +1066,7 @@ if (btnSelectCookiesFile) {
     const filePath = await window.electronAPI.selectCookiesFile();
     if (filePath) {
       document.getElementById('settings-cookies-file-path').value = filePath;
+      triggerAutoSave(0); // setting the value from script fires no change event
     }
   });
 }
@@ -1218,7 +1219,7 @@ export function updateTabDescriptions(settings) {
   const videoDescEl = document.getElementById('video-card-desc');
   if (videoDescEl) {
     if (videoFormat === 'mp4') {
-      videoDescEl.textContent = 'Downloads MP4 (H.264 / AAC) format specifically optimized for AE/PR compatibility.';
+      videoDescEl.textContent = 'Downloads MP4 (H.264 / AAC), ready for After Effects and Premiere Pro. YouTube has H.264 up to 1080p; pick MKV in Settings for 1440p and 4K.';
     } else if (videoFormat === 'mkv') {
       videoDescEl.textContent = 'Downloads MKV (Matroska) container optimized for best quality archiving.';
     } else if (videoFormat === 'webm') {

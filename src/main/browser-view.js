@@ -11,7 +11,24 @@ const ctx = require('./ctx');
 let guestBrowserView = null;
 let guestBrowserHooksVersion = 0;
 
-const BROWSER_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
+// The Chrome version this Electron is built on, so sites do not treat the browser as years out of date.
+const CHROME_MAJOR = String(process.versions.chrome || '146').split('.')[0];
+const BROWSER_USER_AGENT = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_MAJOR}.0.0.0 Safari/537.36`;
+const BROWSER_CLIENT_HINT = `"Chromium";v="${CHROME_MAJOR}", "Google Chrome";v="${CHROME_MAJOR}", "Not-A.Brand";v="99"`;
+
+// "tr-TR,tr;q=0.9,en-US;q=0.8" from the languages set in the operating system.
+let acceptLanguageCache = '';
+function getAcceptLanguage() {
+  if (!acceptLanguageCache) {
+    const preferred = app.getPreferredSystemLanguages();
+    const tags = [];
+    for (const tag of [...preferred, 'en-US']) {
+      for (const candidate of [tag, tag.split('-')[0]]) if (!tags.includes(candidate)) tags.push(candidate);
+    }
+    acceptLanguageCache = tags.slice(0, 6).map((tag, i) => (i === 0 ? tag : `${tag};q=${(1 - i / 10).toFixed(1)}`)).join(',');
+  }
+  return acceptLanguageCache;
+}
 const GUEST_BROWSER_HOOKS_VERSION = 6;
 
 // The in-app browser lives in its own persistent partition so that its catch-all webRequest hooks,
@@ -224,11 +241,11 @@ function applyGuestBrowserHeaders(details, requestHeaders) {
   }
 
   requestHeaders['User-Agent'] = BROWSER_USER_AGENT;
-  requestHeaders['sec-ch-ua'] = '"Chromium";v="122", "Google Chrome";v="122", "Not-A.Brand";v="99"';
+  requestHeaders['sec-ch-ua'] = BROWSER_CLIENT_HINT;
   requestHeaders['sec-ch-ua-mobile'] = '?0';
   requestHeaders['sec-ch-ua-platform'] = '"Windows"';
   if (!getHeaderIgnoreCase(requestHeaders, 'accept-language')) {
-    requestHeaders['Accept-Language'] = 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7';
+    requestHeaders['Accept-Language'] = getAcceptLanguage();
   }
 
   return requestHeaders;
@@ -283,7 +300,7 @@ async function fetchEmbedDocument(targetUrl, referer) {
     const headers = {
       'User-Agent': BROWSER_USER_AGENT,
       'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7'
+      'Accept-Language': getAcceptLanguage()
     };
     if (ref) headers['Referer'] = ref;
 
@@ -555,9 +572,10 @@ ipcMain.on('browser-view-init', async (event, bounds) => {
     
     win.contentView.addChildView(guestBrowserView);
     
-    // Set permission request handler for media and fullscreen support
+    // There is no prompt to ask with, so a site only gets what is harmless to grant unasked. Camera,
+    // microphone ('media'), location and notifications are refused; playing video needs none of them.
     guestSession.setPermissionRequestHandler((webContents, permission, callback) => {
-      const allowed = ['media', 'geolocation', 'notifications', 'fullscreen', 'pointerLock'];
+      const allowed = ['fullscreen', 'pointerLock', 'clipboard-sanitized-write'];
       callback(allowed.includes(permission));
     });
     
@@ -1039,8 +1057,8 @@ function registerMediaProtocols() {
         const fetchHeaders = {
           'User-Agent': BROWSER_USER_AGENT,
           'Accept': '*/*',
-          'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7',
-          'sec-ch-ua': '"Chromium";v="122", "Google Chrome";v="122", "Not-A.Brand";v="99"',
+          'Accept-Language': getAcceptLanguage(),
+          'sec-ch-ua': BROWSER_CLIENT_HINT,
           'sec-ch-ua-mobile': '?0',
           'sec-ch-ua-platform': '"Windows"'
         };

@@ -40,7 +40,7 @@ ipcMain.handle('finish-onboarding', (event, onboardingData) => {
   if (win) {
     if (!ctx.settings.firstRunComplete) {
       ctx.setupDependencies(win);
-    } else {
+    } else if (ctx.settings.autoUpdateDependencies !== false) {
       ctx.checkAndUpdateAllDependencies(win, { silent: false });
     }
   }

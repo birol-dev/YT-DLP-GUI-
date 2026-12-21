@@ -6,6 +6,7 @@ const fs = require('fs');
 const https = require('https');
 const os = require('os');
 const ctx = require('./ctx');
+const { createOutputTracker } = require('./ytdlp-output');
 
 // Video Divider Helpers & Handlers
 
@@ -52,6 +53,13 @@ function buildDivideOutputDir(inputPath) {
     fs.mkdirSync(outputDir, { recursive: true });
   }
   return outputDir;
+}
+
+// First free name, so a second cut of the same video never replaces the first one.
+function freeOutputPath(dir, baseName, ext) {
+  let candidate = path.join(dir, `${baseName}${ext}`);
+  for (let n = 2; fs.existsSync(candidate); n++) candidate = path.join(dir, `${baseName}_${n}${ext}`);
+  return candidate;
 }
 
 function probeLocalVideo(filePath, headers = null) {
@@ -250,7 +258,7 @@ function runSingleFfmpegJob(job, win, jobIndex, totalJobs) {
     
     proc.stderr.on('data', (data) => {
       const text = data.toString();
-      stderr += text;
+      stderr = (stderr + text).slice(-8000);
       
       if (job.duration) {
         const progress = parseFfmpegProgress(text, job.duration);
@@ -279,7 +287,8 @@ function runSingleFfmpegJob(job, win, jobIndex, totalJobs) {
           resolve(job.outputPath);
         }
       } else {
-        reject(new Error(`FFmpeg exited with code ${code}\nStderr: ${stderr}`));
+        const detail = stderr.trim().split(/\r\n|\n|\r/).slice(-4).join('\n');
+        reject(new Error(`FFmpeg exited with code ${code}${detail ? `\n${detail}` : ''}`));
       }
     });
     
@@ -354,6 +363,7 @@ ipcMain.on('divider-import-url', async (event, { url, quality }) => {
 
   const outPath = path.join(sourcesDir, '%(title)s.%(ext)s');
   const args = await ctx.buildVideoDownloadArgs({ url, quality, outPath });
+  args.unshift('--no-playlist'); // one source video, even when the link also names a playlist
 
   const send = (channel, payload) => {
     if (typeof ctx.safeSend === 'function') ctx.safeSend(win, channel, payload);
@@ -366,6 +376,7 @@ ipcMain.on('divider-import-url', async (event, { url, quality }) => {
   const ytProcess = spawn(ytDlpPath, args);
   ctx.registerYtDlpProcess(ytProcess, { group: 'divide' });
   const throttledProgress = ctx.createThrottledProgressSender(win, 'download-progress', 50);
+  const output = createOutputTracker();
   let finalPath = '';
 
   ytProcess.on('error', (err) => {
@@ -375,22 +386,7 @@ ipcMain.on('divider-import-url', async (event, { url, quality }) => {
   ytProcess.stdout.on('data', (data) => {
     const text = data.toString();
     throttledProgress.push(text);
-    const lines = text.split('\n');
-    for (const line of lines) {
-      const destMatch = line.match(/Destination:\s*(.+)/);
-      if (destMatch) {
-        const filePath = destMatch[1].trim();
-        if (!filePath.endsWith('.part') && 
-            !filePath.endsWith('.ytdl') && 
-            !/\.f\d+\.[^.]+$/.test(filePath)) {
-          finalPath = filePath;
-        }
-      }
-      const mergeMatch = line.match(/Merging formats into "(.+)"/);
-      if (mergeMatch) finalPath = mergeMatch[1].trim();
-      const existMatch = line.match(/\[download\]\s+(.+)\s+has already been downloaded/);
-      if (existMatch) finalPath = existMatch[1].trim();
-    }
+    output.push(text);
   });
 
   ytProcess.stderr.on('data', (data) => throttledProgress.push(data.toString()));
@@ -398,7 +394,7 @@ ipcMain.on('divider-import-url', async (event, { url, quality }) => {
   ytProcess.on('close', async (code) => {
     throttledProgress.flush();
     if (code === 0) {
-      finalPath = ctx.resolveFinalDownloadPath(finalPath, sourcesDir, downloadStartedAt);
+      finalPath = ctx.resolveFinalDownloadPath(output.end().filePath, sourcesDir, downloadStartedAt);
       if (finalPath && fs.existsSync(finalPath)) {
         try {
           const meta = await probeLocalVideo(finalPath);
@@ -438,10 +434,13 @@ ipcMain.on('divide-video', async (event, { inputPath, mode, options }) => {
     const reencodeExt = getReencodeExtension(ext);
     const baseName = path.basename(inputPath, ext);
     const sanitizedBase = sanitizeFilename(baseName);
+    if ((mode === 'fast' || mode === 'precise') && !(options.endTimeSeconds > options.startTimeSeconds)) {
+      throw new Error('The end of the cut must be after its start.');
+    }
     const outputDir = buildDivideOutputDir(inputPath);
 
     if (mode === 'fast') {
-      const outputPath = path.join(outputDir, `${sanitizedBase}_fast_cut${ext}`);
+      const outputPath = freeOutputPath(outputDir, `${sanitizedBase}_fast_cut`, ext);
       const duration = options.endTimeSeconds - options.startTimeSeconds;
       jobs.push({
         label: 'Fast Split',
@@ -450,11 +449,12 @@ ipcMain.on('divide-video', async (event, { inputPath, mode, options }) => {
         duration: duration
       });
     } else if (mode === 'precise') {
-      const outputPath = path.join(outputDir, `${sanitizedBase}_precise_cut${reencodeExt}`);
+      const outputPath = freeOutputPath(outputDir, `${sanitizedBase}_precise_cut`, reencodeExt);
       const duration = options.endTimeSeconds - options.startTimeSeconds;
       jobs.push({
         label: 'Precise Split (Re-encode)',
-        args: ['-y', '-i', inputPath, '-ss', options.startTimeStr, '-to', options.endTimeStr, '-c:v', 'libx264', '-preset', 'faster', '-threads', '0', '-crf', '18', '-c:a', 'aac', outputPath],
+        // Seeking before -i is just as exact when re-encoding, and skips decoding everything before the cut.
+        args: ['-y', '-ss', options.startTimeStr, '-i', inputPath, '-t', duration.toFixed(3), '-c:v', 'libx264', '-preset', 'faster', '-threads', '0', '-crf', '18', '-c:a', 'aac', outputPath],
         outputPath,
         duration: duration
       });
@@ -532,6 +532,7 @@ ipcMain.on('divide-video', async (event, { inputPath, mode, options }) => {
 ctx.sanitizeFilename = sanitizeFilename;
 ctx.getReencodeExtension = getReencodeExtension;
 ctx.buildDivideOutputDir = buildDivideOutputDir;
+ctx.freeOutputPath = freeOutputPath;
 ctx.probeLocalVideo = probeLocalVideo;
 ctx.parseFfmpegProgress = parseFfmpegProgress;
 ctx.runSingleFfmpegJob = runSingleFfmpegJob;

@@ -26,6 +26,7 @@ The application utilizes a secure, isolated Electron architecture to partition l
 | `dialogs.js` | Folder and cookies-file pickers |
 | `downloads.js` | Video, audio, subtitles, and Instagram downloads; playlist probe; cancel; clipboard |
 | `clipper.js` / `clipper-streams.js` | Clipper metadata + preview stream selection, preview remux, section downloads, googlevideo header rewrites |
+| `ytdlp-output.js` | Splits yt-dlp output into lines and tracks the final file path, incl. "already downloaded" |
 | `twitch.js` / `twitch-helpers.js` | Twitch VOD info + downloads; pure URL / format / argument / progress helpers |
 | `divider.js` | `probeLocalVideo` (FFmpeg metadata probe), divider import, FFmpeg split job queue |
 | `gif.js` | Video to GIF conversion |
@@ -33,7 +34,7 @@ The application utilizes a secure, isolated Electron architecture to partition l
 | `browser-view.js` | In-app browser (`WebContentsView`), media sniffer, stream capture, `media-preview` / `browser-proxy` protocol handlers |
 | `onboarding.js` | System info, dependency audit, and onboarding completion |
 
-`clipper-streams.js` and `twitch-helpers.js` have no Electron dependency so the unit tests can `require` them under plain Node.
+`clipper-streams.js`, `twitch-helpers.js`, `compressor-helpers.js` and `ytdlp-output.js` have no Electron dependency so the unit tests can `require` them under plain Node.
 
 ### Inter-Process Communication (IPC)
 Most processes follow a standard callback or message payload loop:
@@ -97,16 +98,16 @@ While a switch or force update is running, new downloads, probes, and cookie tes
 
 ## Core Feature Workflows & Commands
 
-All downloads save under the base download folder from Settings (default: the OS Downloads folder) with the output template `%(title)s.%(ext)s` and `--no-mtime`, except where noted.
+All downloads save under the base download folder from Settings (default: the OS Downloads folder) with the output template `%(title)s.%(ext)s` and `--no-mtime`, except where noted. Every yt-dlp call gets `--encoding utf-8` (added in `appendYtDlpCookieArgs`), because a piped yt-dlp on Windows prints in the system code page otherwise.
 
 ### 1. Video Downloads (Adobe After Effects Compatibility)
 The default MP4 container requests H.264 video paired with M4A audio, which imports seamlessly into Premiere Pro and After Effects without codec errors. `quality` is the **Max Quality** selection (default from Settings).
 - **Command Arguments** (MP4 default):
   ```js
-  '-f', `bestvideo[vcodec^=avc1][height<=${quality}]+bestaudio[ext=m4a]/best[ext=mp4]/best`,
+  '-f', `bestvideo[vcodec^=avc1][height<=${quality}]+bestaudio[ext=m4a]/best[ext=mp4][height<=?${quality}]/best[height<=?${quality}]/best`,
   '--merge-output-format', 'mp4'
   ```
-- **Other containers**: MKV uses `bestvideo[height<=${quality}]+bestaudio/best`; WebM uses `bestvideo[ext=webm][height<=${quality}]+bestaudio[ext=webm]/best[ext=webm]/best`.
+- **Other containers**: MKV uses `bestvideo[height<=${quality}]+bestaudio`, WebM uses `bestvideo[ext=webm][height<=${quality}]+bestaudio[ext=webm]`, each with the same quality-limited fallbacks. YouTube has no H.264 above 1080p, so 1440p and 4K need one of these.
 - **Playlists**: For playlist-looking URLs the renderer first calls `probe-playlist` (`--flat-playlist --dump-single-json`) to show the playlist title and item count in the progress banner; yt-dlp then downloads every item.
 - **Directory**: Saved to `Downloads/yt-videos/`.
 
@@ -140,6 +141,7 @@ Supports downloading Reels, Posts, and IGTV videos as video clips or audio extra
   ```
 - **Audio Arguments**: Same as YouTube audio, using the Preferred Audio Format.
 - **Errors**: Login / rate-limit / empty-media failures get a hint to configure browser cookies or switch to the Master channel.
+- **File name**: `%(title).120B [%(id)s].%(ext)s`. Every post of an account has the title "Video by <user>", so the id keeps them apart.
 - **Directories**: Saved to `Downloads/ig-videos/` or `Downloads/ig-audios/`.
 
 ### 5. Video Clipper
@@ -149,6 +151,7 @@ Loads metadata with `yt-dlp --dump-json` (`fetch-video-info`) and plays a previe
 - **YouTube headers**: Requests to `googlevideo.com` / `youtube.com` get a YouTube `Referer` / `Origin` and permissive CORS response headers so the preview can stream.
 - **Command Arguments**: Uses `yt-dlp`'s range-cut parameter to avoid downloading the whole file, forcing keyframes at the cut points:
   ```js
+  '--no-playlist',
   '--download-sections', `*${startTime}-${endTime}`,
   '--force-keyframes-at-cuts'
   ```
@@ -175,13 +178,13 @@ Loads a Twitch VOD, highlight or clip, lists its real renditions, and downloads 
 - **Directory**: Saved to `Downloads/twitch-vods/`.
 
 ### 7. Video Divider
-Slices local video files or imported YouTube downloads into sections or segments using a sequential FFmpeg job queue in `src/main/divider.js`. Every job runs with `-y` (overwrite).
+Slices local video files or imported YouTube downloads into sections or segments using a sequential FFmpeg job queue in `src/main/divider.js`. Fast and precise cuts take the next free name (`_fast_cut_2`, …); chunks and spatial crops replace the previous run.
 - **Import**: `divider-import-url` downloads the source with the same arguments as a Video download into `Downloads/yt-divided/sources/`, then probes it.
 - **Modes**:
   - **Fast Split**: Splits instantly on keyframe bounds without re-encoding:
     `['-ss', startTime, '-i', inputPath, '-t', duration, '-c', 'copy', outputPath]`
   - **Precise Split**: Re-encodes the selected range for frame-accurate cut points:
-    `['-i', inputPath, '-ss', startTime, '-to', endTime, '-c:v', 'libx264', '-preset', 'faster', '-threads', '0', '-crf', '18', '-c:a', 'aac', outputPath]`
+    `['-ss', startTime, '-i', inputPath, '-t', duration, '-c:v', 'libx264', '-preset', 'faster', '-threads', '0', '-crf', '18', '-c:a', 'aac', outputPath]`
   - **Equal Chunks**: Chops the timeline into equal duration segments named `part000`, `part001`, …:
     `['-i', inputPath, '-c', 'copy', '-f', 'segment', '-segment_time', time, '-reset_timestamps', '1', outputPattern]`
   - **Spatial Split**: Crops the video canvas into halves, re-encoding video (`libx264 -preset faster -crf 18`) and copying audio:
@@ -196,7 +199,7 @@ Converts a trimmed range of a local video into an animated GIF with a generated 
 - **Command Arguments**:
   ```js
   '-ss', startTime, '-t', duration, '-i', inputPath,
-  '-vf', `fps=${fps},scale=${width}:-1:flags=bicubic,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3`
+  '-vf', `fps=${fps},scale='min(iw,${width})':-1:flags=bicubic,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3`
   ```
   `width` is `iw` when **Original** is selected.
 - **Directory**: Saved to `Downloads/gif-exports/` as `<sanitized_name>_<timestamp>.gif`.
@@ -234,7 +237,7 @@ A `WebContentsView` overlaid on the Browser tab (`browser-view-init`, `-load`, `
 ## Shared UI Components & State
 
 ### Settings Management
-Settings are stored locally in `settings.json` within the app's `userData` folder. Saves are merged in memory and written to disk after a 120 ms debounce, and flushed synchronously when the app quits.
+Settings are stored locally in `settings.json` within the app's `userData` folder. Saves are merged in memory and written to disk after a 120 ms debounce (to a side file that is then swapped in), and flushed synchronously when the app quits. A file that cannot be parsed is kept as `settings.json.damaged`.
 - **Auto-Save**: All setting controls (download folders, video/audio formats, default qualities, theme colors, notification sounds, weather location, cookies, and API keys) auto-save seamlessly in real-time with debouncing for text inputs and immediate persist for dropdowns, toggles, and buttons.
 - Key properties include `downloadDir`, `defaultQuality`, `defaultSubLang`, `videoFormat`, `audioFormat`, `accentColor`, `soundEnabled`, `autoOpenFolder`, weather location fields, cookie settings (`cookiesFromBrowser`, `cookiesBrowserProfile`, `cookiesFile`), Music Finder credentials (`acoustidKey`, `acrcloudKey`, `acrcloudSecret`, `acrcloudHost`, `musicFinderService`, `acoustidScanInterval`), and the yt-dlp / FFmpeg update state. See `initSettings` in `src/main/settings.js` for the full list of defaults.
 

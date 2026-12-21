@@ -676,7 +676,9 @@ export async function copyTextToClipboard(text) {
   }
 }
 
-export function showDownloadCompleteCard({ type, url, filePath, title, thumbnail }) {
+export function showDownloadCompleteCard({ type, url, filePath, title, thumbnail, alreadyExisted }) {
+  if (type === 'divider-import') return; // shown inside the Divider tab
+
   let targetKey = 'video';
   if (type === 'audio') targetKey = 'audio';
   else if (type === 'subtitles') targetKey = 'subtitles';
@@ -718,10 +720,20 @@ export function showDownloadCompleteCard({ type, url, filePath, title, thumbnail
     elements.icon.style.display = 'flex';
   }
 
+  // yt-dlp skips a download when a file with that name is there already. Say so: the file may be an
+  // older copy in another quality.
+  const heading = elements.card.querySelector('.download-complete-title');
+  if (heading) {
+    if (!heading.dataset.doneText) heading.dataset.doneText = heading.textContent;
+    heading.textContent = alreadyExisted ? 'Already Downloaded, Nothing New Saved' : heading.dataset.doneText;
+    heading.title = alreadyExisted ? 'A file with this name was already there, so nothing new was saved. Rename or delete it to download again.' : '';
+  }
+
   // Update Title and Path
   if (elements.title) elements.title.textContent = displayTitle;
   if (elements.path) {
-    elements.path.textContent = filePath ? `Saved to: ${filePath}` : 'Saved to Downloads';
+    const prefix = alreadyExisted ? 'Existing file' : 'Saved to';
+    elements.path.textContent = filePath ? `${prefix}: ${filePath}` : 'Saved to Downloads';
     elements.path.title = filePath || '';
   }
 
@@ -878,7 +890,9 @@ window.electronAPI.onDownloadError((error) => {
 });
 
 window.electronAPI.onDownloadComplete((data) => {
-  appendLog(`[✓] Download Complete: ${data.url} (${data.type})`, 'log-success');
+  appendLog(data.alreadyExisted
+    ? `[i] Already downloaded earlier, so nothing new was saved. Rename or delete the file to download it again: ${data.filePath}`
+    : `[✓] Download Complete: ${data.url} (${data.type})`, 'log-success');
   saveRecent(data.url, data.type, data.filePath);
   if (state.currentSettings.soundEnabled) {
     playSuccessChime();

@@ -258,10 +258,12 @@ export async function loadDividerSource(filePath) {
     
     updateDividerSliderUI();
     updateChunksCountPreview();
+    return true;
   } catch (err) {
     if (dividerLoading) dividerLoading.style.display = 'none';
     if (dividerImportZone) dividerImportZone.style.display = 'flex';
     alert('Failed to load local video file:\n' + err.message);
+    return false;
   }
 }
 
@@ -640,10 +642,12 @@ if (btnDividerOpenFolder) {
 }
 
 // IPC Receivers for import yt-dlp & division progress
-window.electronAPI.onDividerImportComplete((data) => {
+window.electronAPI.onDividerImportComplete(async (data) => {
   isDividerImporting = false;
-  loadDividerSource(data.filePath);
   stopDownloadIndicator();
+  // Loading hides the message area, so the success note has to wait for it.
+  const loaded = await loadDividerSource(data.filePath);
+  if (!loaded) return;
   
   // Show clean inline success status for remote source import
   const inlineStatus = document.getElementById('divider-inline-status-container');

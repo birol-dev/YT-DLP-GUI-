@@ -52,7 +52,11 @@ async function exportSessionCookies() {
   }
 }
 
-async function appendYtDlpCookieArgs(args, cookieConfig) {
+// Every yt-dlp call goes through here, so this is also where its output is switched to UTF-8. On
+// Windows a piped yt-dlp prints in the system code page otherwise, which garbles non-English titles
+// and leaves the app with file paths that do not exist.
+async function appendYtDlpCookieArgs(callerArgs, cookieConfig) {
+  const args = ['--encoding', 'utf-8', ...callerArgs];
   if (cookieConfig === false) return args;
 
   let browser = '';
@@ -181,7 +185,7 @@ async function cleanupOldBinaries(dir) {
   } catch (e) {}
 }
 
-async function replaceLocalBinary(tempPath, destPath, { minSizeBytes = 500000, maxRetries = 6, retryDelayMs = 300 } = {}) {
+async function replaceLocalBinary(tempPath, destPath, { minSizeBytes = 500000, maxRetries = 6, retryDelayMs = 300, killHolders = true } = {}) {
   if (!fs.existsSync(tempPath)) {
     throw new Error(`Replacement failed: temporary binary not found at ${tempPath}`);
   }
@@ -212,7 +216,7 @@ async function replaceLocalBinary(tempPath, destPath, { minSizeBytes = 500000, m
       } catch (err) {
         lastError = err;
         if (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES') {
-          if (process.platform === 'win32' && attempt >= 2) {
+          if (killHolders && process.platform === 'win32' && attempt >= 2) {
             try {
               exec(`taskkill /F /IM ${path.basename(destPath)}`, { windowsHide: true }, () => {});
             } catch (kErr) {}
@@ -262,7 +266,34 @@ async function replaceLocalBinary(tempPath, destPath, { minSizeBytes = 500000, m
   return true;
 }
 
+// Asking yt-dlp for its version takes a second or two, and the settings page asks after every change.
+// The answer only changes with the binary, so it is kept until the file does.
+let versionInfoCache = null; // { key, info: Promise }
+
+function versionInfoCacheKey() {
+  try {
+    const stat = fs.statSync(ctx.localYtDlp);
+    return `local:${stat.mtimeMs}:${stat.size}`;
+  } catch {
+    return `path:${Math.floor(Date.now() / 60000)}`; // a yt-dlp from PATH is asked again every minute
+  }
+}
+
 async function getYtDlpVersionInfo() {
+  const key = versionInfoCacheKey();
+  if (!versionInfoCache || versionInfoCache.key !== key) {
+    versionInfoCache = { key, info: readYtDlpVersionInfo() };
+  }
+  const current = versionInfoCache;
+  const info = await current.info.catch((err) => {
+    if (versionInfoCache === current) versionInfoCache = null;
+    throw err;
+  });
+  if (!info.version && versionInfoCache === current) versionInfoCache = null; // failed: ask again next time
+  return { ...info, channel: normalizeYtDlpChannel(ctx.settings.ytDlpChannel) };
+}
+
+async function readYtDlpVersionInfo() {
   const localExists = fs.existsSync(ctx.localYtDlp);
   if (!localExists && !(await ctx.isCommandInPath('yt-dlp'))) {
     return {
@@ -531,7 +562,14 @@ async function syncYtDlpChannel(win, { ensureLocal = false, silent = false } = {
 }
 
 
+let nodeBinaryForYtDlp; // looked up once: the search starts a blocking child process
+
 function resolveNodeBinaryForYtDlp() {
+  if (nodeBinaryForYtDlp === undefined) nodeBinaryForYtDlp = findNodeBinaryForYtDlp();
+  return nodeBinaryForYtDlp;
+}
+
+function findNodeBinaryForYtDlp() {
   const candidates = [
     process.env.YTDLP_NODE_PATH,
     process.env.npm_node_execpath,
@@ -607,7 +645,8 @@ async function runYtDlpProcess(args, cookieConfig, timeoutMs = 90000, meta = {})
     };
 
     const timer = setTimeout(() => {
-      try { proc.kill(); } catch { /* ignore */ }
+      // yt-dlp.exe unpacks itself and runs as a child, so killing only the outer process leaves it running.
+      ctx.killProcessTree(proc).catch(() => {});
       finish({
         code: -2,
         stdout,
@@ -931,6 +970,7 @@ async function checkUpdates(win, retryCount = 0) {
   try {
     // 1. Try yt-dlp built-in update check first without passing browser cookies
     const updateResult = await runYtDlpProcess(['--update-to', targetChannel], false, 35000);
+    versionInfoCache = null; // it may just have replaced itself
     const combined = `${updateResult.stdout}\n${updateResult.stderr}`;
 
     const updateSucceeded = updateResult.code === 0 ||

@@ -7,6 +7,8 @@ let clipperDuration = 0;
 let clipperStartVal = 0;
 let clipperEndVal = 0;
 let isPreviewingClip = false;
+// The video in the workspace. The URL box can be edited after loading, so it is not a safe source.
+let clipperLoadedUrl = '';
 
 
 // Elements
@@ -154,6 +156,19 @@ export function handleMouseUp() {
   document.removeEventListener('mouseup', handleMouseUp);
 }
 
+// Selects the whole video of the given length.
+function setClipperDuration(seconds) {
+  clipperDuration = seconds;
+  clipperStartVal = 0;
+  clipperEndVal = seconds;
+  clipperDurationBadge.textContent = secondsToHHMMSS(seconds);
+  clipperLabelTotal.textContent = secondsToHHMMSS(seconds);
+  clipperLabelCurrent.textContent = secondsToHHMMSS(0);
+  clipperStartInput.value = secondsToHHMMSS(0);
+  clipperEndInput.value = secondsToHHMMSS(seconds);
+  updateClipperSliderUI();
+}
+
 // Load Video Info Handler
 if (clipperLoadBtn) {
   clipperLoadBtn.addEventListener('click', async () => {
@@ -181,18 +196,11 @@ if (clipperLoadBtn) {
       clipperLoadBtn.disabled = false;
       
       if (res.success) {
-        clipperDuration = res.duration;
-        clipperStartVal = 0;
-        clipperEndVal = res.duration;
+        clipperLoadedUrl = url;
         
         clipperTitle.textContent = res.title;
         clipperThumbnail.src = res.thumbnail;
-        clipperDurationBadge.textContent = secondsToHHMMSS(res.duration);
-        clipperLabelTotal.textContent = secondsToHHMMSS(res.duration);
-        clipperLabelCurrent.textContent = secondsToHHMMSS(0);
-        
-        clipperStartInput.value = secondsToHHMMSS(0);
-        clipperEndInput.value = secondsToHHMMSS(res.duration);
+        setClipperDuration(res.duration);
         
         if (res.streamUrl) {
           // Mute by default: missing audio devices must not kill video decode.
@@ -236,6 +244,11 @@ if (clipperPlayer) {
       clipperAudio.pause();
       clipperAudio.removeAttribute('src');
     }
+  });
+
+  // Direct video links come without a length; the markers need one, so take it from the player.
+  clipperPlayer.addEventListener('loadedmetadata', () => {
+    if (!(clipperDuration > 0) && Number.isFinite(clipperPlayer.duration)) setClipperDuration(clipperPlayer.duration);
   });
 
   clipperPlayer.addEventListener('play', () => {
@@ -413,15 +426,19 @@ export function startClipperDownload(format) {
     return;
   }
   
-  const url = clipperUrlInput.value.trim();
+  const url = clipperLoadedUrl;
   const quality = document.getElementById('clipper-quality').value;
   
   if (!url) return;
-  
-  hideDownloadCompleteCard('clipper');
 
   const startStr = secondsToHHMMSS(clipperStartVal);
   const endStr = secondsToHHMMSS(clipperEndVal);
+  if (startStr === endStr) {
+    alert('The clip is empty. Move the end marker at least one second after the start.');
+    return;
+  }
+
+  hideDownloadCompleteCard('clipper');
   
   if (clipperPlayer && typeof clipperPlayer.pause === 'function') {
     clipperPlayer.pause();

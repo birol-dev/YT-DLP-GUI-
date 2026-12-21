@@ -2,8 +2,14 @@ import { escapeHtml, safeHttpUrl } from './html.js';
 
 // Recents Logic
 export function getRecents() {
-  const recents = localStorage.getItem('yt-recents');
-  return recents ? JSON.parse(recents) : [];
+  // A damaged entry must not take the whole app down with it: this runs while the app starts.
+  try {
+    const recents = JSON.parse(localStorage.getItem('yt-recents') || '[]');
+    return Array.isArray(recents) ? recents.filter((item) => item && typeof item === 'object') : [];
+  } catch (err) {
+    console.warn('Recents could not be read:', err);
+    return [];
+  }
 }
 
 export function saveRecent(url, type, filePath) {
@@ -89,6 +95,8 @@ export function renderRecents() {
   const list = document.getElementById('recents-list');
   list.innerHTML = '';
   const recents = getRecents();
+  const clearBtn = document.getElementById('btn-clear-recents');
+  if (clearBtn) clearBtn.disabled = recents.length === 0;
   
   if (recents.length === 0) {
     list.innerHTML = '<li style="color: var(--muted-foreground); text-align: center; padding: 2rem;">No recent downloads.</li>';
@@ -143,6 +151,7 @@ export function renderRecents() {
       urlEl.addEventListener('click', () => {
         const safeUrl = safeHttpUrl(itemUrl);
         if (safeUrl) window.electronAPI.openExternalUrl(safeUrl);
+        else if (item.filePath) window.electronAPI.openFolder(item.filePath); // compressed files have a path, not a link
       });
     }
 
@@ -165,6 +174,15 @@ if (openVideoDirBtn) {
 if (openAudioDirBtn) {
   openAudioDirBtn.addEventListener('click', () => {
     window.electronAPI.openDownloadFolder('audio');
+  });
+}
+
+const clearRecentsBtn = document.getElementById('btn-clear-recents');
+if (clearRecentsBtn) {
+  clearRecentsBtn.addEventListener('click', () => {
+    if (!confirm('Clear the Recents list? The downloaded files are not deleted.')) return;
+    localStorage.removeItem('yt-recents');
+    renderRecents();
   });
 }
 

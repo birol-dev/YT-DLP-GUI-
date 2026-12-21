@@ -161,6 +161,11 @@ function runFpcalc(filePath) {
   });
 }
 
+// A scan can outlive the window it was started from.
+function sendTo(win, channel, payload) {
+  if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
+}
+
 function cleanupDirectory(dirPath) {
   try {
     if (fs.existsSync(dirPath)) {
@@ -204,8 +209,8 @@ async function performLocalFileRecognition(inputPath, win) {
       throw new Error('ACRCloud credentials are not configured. Please verify your Access Key and Access Secret in the Settings tab.');
     }
 
-    win.webContents.send('scan-status', 'Probing file duration...');
-    win.webContents.send('scan-progress', 5);
+    sendTo(win, 'scan-status', 'Probing file duration...');
+    sendTo(win, 'scan-progress', 5);
     
     const meta = await ctx.probeLocalVideo(inputPath);
     const duration = meta.duration;
@@ -213,8 +218,8 @@ async function performLocalFileRecognition(inputPath, win) {
       throw new Error('Could not determine audio/video file duration. The file format may be unsupported.');
     }
 
-    win.webContents.send('scan-status', `File loaded. Duration: ${Math.round(duration)}s. Creating slices...`);
-    win.webContents.send('scan-progress', 10);
+    sendTo(win, 'scan-status', `File loaded. Duration: ${Math.round(duration)}s. Creating slices...`);
+    sendTo(win, 'scan-progress', 10);
 
     if (!fs.existsSync(tempDir)) {
       fs.mkdirSync(tempDir, { recursive: true });
@@ -230,7 +235,7 @@ async function performLocalFileRecognition(inputPath, win) {
       slicePoints.push(0);
     }
 
-    win.webContents.send('scan-status', `Scanning at ${slicePoints.length} interval(s) across the track...`);
+    sendTo(win, 'scan-status', `Scanning at ${slicePoints.length} interval(s) across the track...`);
 
     const ffmpeg = fluentFfmpeg || require('fluent-ffmpeg');
     ffmpeg.setFfmpegPath(ctx.getFfmpegPath());
@@ -242,8 +247,8 @@ async function performLocalFileRecognition(inputPath, win) {
       const slicePath = path.join(tempDir, `slice_${i}.wav`);
       
       const percentage = Math.round(10 + (i / slicePoints.length) * 80);
-      win.webContents.send('scan-progress', percentage);
-      win.webContents.send('scan-status', `[${i+1}/${slicePoints.length}] Slicing audio at ${secondsToHHMMSS(startTime)}...`);
+      sendTo(win, 'scan-progress', percentage);
+      sendTo(win, 'scan-status', `[${i+1}/${slicePoints.length}] Slicing audio at ${secondsToHHMMSS(startTime)}...`);
 
       try {
         await new Promise((resolve, reject) => {
@@ -269,7 +274,7 @@ async function performLocalFileRecognition(inputPath, win) {
       let track = null;
 
       if (service === 'acoustid') {
-        win.webContents.send('scan-status', `[${i+1}/${slicePoints.length}] Fingerprinting clip locally...`);
+        sendTo(win, 'scan-status', `[${i+1}/${slicePoints.length}] Fingerprinting clip locally...`);
         let fpData;
         try {
           fpData = await runFpcalc(slicePath);
@@ -277,7 +282,7 @@ async function performLocalFileRecognition(inputPath, win) {
           throw new Error(`Fingerprinting utility (fpcalc) failed to process clip at ${secondsToHHMMSS(startTime)}: ${err.message}`);
         }
 
-        win.webContents.send('scan-status', `[${i+1}/${slicePoints.length}] Querying AcoustID database...`);
+        sendTo(win, 'scan-status', `[${i+1}/${slicePoints.length}] Querying AcoustID database...`);
         // AcoustID only returns recordings whose stored length is within a few seconds of `duration`,
         // so it must be the length of the whole file (the track), not of the 30 s slice that was fingerprinted.
         let response;
@@ -311,7 +316,7 @@ async function performLocalFileRecognition(inputPath, win) {
         track = extractTrackInfo(apiData);
 
       } else if (service === 'acrcloud') {
-        win.webContents.send('scan-status', `[${i+1}/${slicePoints.length}] Querying ACRCloud database...`);
+        sendTo(win, 'scan-status', `[${i+1}/${slicePoints.length}] Querying ACRCloud database...`);
         const accessKey = ctx.settings.acrcloudKey;
         const accessSecret = ctx.settings.acrcloudSecret;
         const host = ctx.settings.acrcloudHost || 'identify-us-west-2.acrcloud.com';
@@ -381,8 +386,8 @@ async function performLocalFileRecognition(inputPath, win) {
       }
     }
 
-    win.webContents.send('scan-status', 'Aggregating results and cleaning up...');
-    win.webContents.send('scan-progress', 95);
+    sendTo(win, 'scan-status', 'Aggregating results and cleaning up...');
+    sendTo(win, 'scan-progress', 95);
 
     const filteredResults = [];
     let lastTrack = null;
@@ -398,13 +403,13 @@ async function performLocalFileRecognition(inputPath, win) {
       }
     }
 
-    win.webContents.send('scan-progress', 100);
-    win.webContents.send('scan-status', `Scanning complete. Found ${filteredResults.length} song(s).`);
-    win.webContents.send('scan-complete', filteredResults);
+    sendTo(win, 'scan-progress', 100);
+    sendTo(win, 'scan-status', `Scanning complete. Found ${filteredResults.length} song(s).`);
+    sendTo(win, 'scan-complete', filteredResults);
 
   } catch (err) {
     console.error('Scan local file error:', err);
-    win.webContents.send('scan-error', err.message || 'An error occurred during file scanning.');
+    sendTo(win, 'scan-error', err.message || 'An error occurred during file scanning.');
   } finally {
     cleanupDirectory(tempDir);
   }
@@ -434,8 +439,8 @@ ipcMain.on('scan-youtube-url', async (event, url) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   if (ctx.isYtDlpSwitchInProgress(win, 'scan-error')) return;
 
-  win.webContents.send('scan-status', 'Downloading audio track from YouTube...');
-  win.webContents.send('scan-progress', 2);
+  sendTo(win, 'scan-status', 'Downloading audio track from YouTube...');
+  sendTo(win, 'scan-progress', 2);
   
   const cacheDir = path.join(app.getPath('temp'), 'yt-music-finder-cache');
   if (!fs.existsSync(cacheDir)) {
@@ -444,6 +449,7 @@ ipcMain.on('scan-youtube-url', async (event, url) => {
   
   const tempOutPattern = path.join(cacheDir, `temp_scan_${Date.now()}.%(ext)s`);
   const args = [
+    '--no-playlist', // scan this video, not the whole list the link came from
     '-f', 'bestaudio',
     '-x',
     '--audio-format', 'mp3',
@@ -454,7 +460,7 @@ ipcMain.on('scan-youtube-url', async (event, url) => {
   if (fs.existsSync(ctx.localFfmpeg)) {
     args.push('--ffmpeg-location', ctx.localBinDir);
   }
-  args.push(url);
+  args.push('--', url);
   const finalArgs = await ctx.appendYtDlpCookieArgs(args);
 
   const ytDlpPath = ctx.getYtDlpPath();
@@ -469,9 +475,7 @@ ipcMain.on('scan-youtube-url', async (event, url) => {
   ytProcess.on('error', (err) => {
     if (hasSentError) return;
     hasSentError = true;
-    if (win && !win.isDestroyed()) {
-      win.webContents.send('scan-error', `Failed to start YouTube audio downloader: ${err.message}`);
-    }
+    sendTo(win, 'scan-error', `Failed to start YouTube audio downloader: ${err.message}`);
   });
 
   ytProcess.stderr.on('data', (data) => {
@@ -484,7 +488,7 @@ ipcMain.on('scan-youtube-url', async (event, url) => {
     if (percentMatch) {
       const percentage = parseFloat(percentMatch[1]);
       const scaled = Math.round(2 + (percentage / 100) * 8); // Scaled from 2% to 10%
-      win.webContents.send('scan-progress', scaled);
+      sendTo(win, 'scan-progress', scaled);
     }
   });
 
@@ -493,7 +497,7 @@ ipcMain.on('scan-youtube-url', async (event, url) => {
     if (code === 0) {
       finalPath = ctx.resolveFinalDownloadPath('', cacheDir, downloadStartedAt);
       if (finalPath && fs.existsSync(finalPath)) {
-        win.webContents.send('scan-status', 'Audio download completed. Commencing recognition loop...');
+        sendTo(win, 'scan-status', 'Audio download completed. Commencing recognition loop...');
         await performLocalFileRecognition(finalPath, win);
         try {
           fs.unlinkSync(finalPath);
@@ -502,19 +506,19 @@ ipcMain.on('scan-youtube-url', async (event, url) => {
         }
       } else {
         hasSentError = true;
-        win.webContents.send('scan-error', 'Failed to locate the downloaded audio file.');
+        sendTo(win, 'scan-error', 'Failed to locate the downloaded audio file.');
       }
     } else if (code === null || ctx.wasProcessStopped(ytProcess)) {
       // Killed (user cancelled / channel switch) - not a real yt-dlp failure
       hasSentError = true;
-      win.webContents.send('scan-error', 'Audio download was cancelled.');
+      sendTo(win, 'scan-error', 'Audio download was cancelled.');
     } else {
       hasSentError = true;
       const errMsg = stderrData.trim();
       const lines = errMsg.split('\n').map(l => l.trim()).filter(Boolean);
       const errorLines = lines.filter(l => l.toLowerCase().includes('error:'));
       const cleanMsg = errorLines.length > 0 ? errorLines.join('\n') : (lines.slice(-2).join('\n') || `Exit code ${code}`);
-      win.webContents.send('scan-error', `Audio download failed: ${cleanMsg}`);
+      sendTo(win, 'scan-error', `Audio download failed: ${cleanMsg}`);
     }
   });
 });

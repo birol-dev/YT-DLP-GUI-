@@ -8,6 +8,8 @@ const os = require('os');
 const crypto = require('crypto');
 const ctx = require('./ctx');
 const { extractStreamUrls } = require('./clipper-streams');
+const { createLineSplitter, createOutputTracker } = require('./ytdlp-output');
+const { parseFfmpegProgressLine, formatSectionProgressLine, isYtDlpStatusLine } = require('./twitch-helpers');
 
 const PREVIEW_FORMAT =
   'bv*[vcodec^=avc1][height<=480]+ba[acodec^=mp4a]/bv*[vcodec^=avc1][height<=720]+ba[acodec^=mp4a]/bv*[vcodec^=avc1]+ba[acodec^=mp4a]/b[ext=mp4]/best[vcodec^=avc1]/best';
@@ -23,6 +25,28 @@ function getClipperPreviewDir() {
   const dir = path.join(app.getPath('userData'), 'clipper-previews');
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+// "HH:MM:SS", "MM:SS" or plain seconds
+function clockToSeconds(value) {
+  return String(value).split(':').reduce((total, part) => total * 60 + Number(part), 0);
+}
+
+// Remuxed previews are only a cache: keep the newest ones so the folder cannot grow forever.
+const PREVIEW_CACHE_LIMIT = 10;
+
+function pruneClipperPreviews(dir) {
+  try {
+    const files = fs.readdirSync(dir)
+      .map((name) => path.join(dir, name))
+      .map((file) => ({ file, mtime: fs.statSync(file).mtimeMs }))
+      .sort((a, b) => b.mtime - a.mtime);
+    for (const { file } of files.slice(PREVIEW_CACHE_LIMIT)) {
+      try { fs.unlinkSync(file); } catch { /* still playing */ }
+    }
+  } catch (err) {
+    console.error('Could not tidy the clipper previews:', err.message);
+  }
 }
 
 function previewCacheKey(url) {
@@ -66,6 +90,7 @@ async function buildRemuxedClipperPreview(cleanUrl) {
     return toPlayablePreviewUrl(outFile);
   }
 
+  pruneClipperPreviews(dir);
   const tempTemplate = path.join(dir, `${key}.%(ext)s`);
   const args = [
     '--no-playlist',
@@ -188,6 +213,12 @@ if (ipcMain) {
   const win = BrowserWindow.fromWebContents(event.sender);
   if (ctx.isYtDlpSwitchInProgress(win, 'download-error')) return;
 
+  const clipLength = clockToSeconds(endTime) - clockToSeconds(startTime);
+  if (!(clipLength > 0)) {
+    if (win && !win.isDestroyed()) win.webContents.send('download-error', '[CLIP] The end of the clip must be after its start.');
+    return;
+  }
+
   const baseDir = ctx.settings.downloadDir || app.getPath('downloads');
   const isAudio = format === 'audio';
   const subDir = isAudio ? 'yt-audios' : 'yt-videos';
@@ -219,13 +250,13 @@ if (ipcMain) {
     let mergeFormat = '';
 
     if (videoFormat === 'webm') {
-      formatStr = `bestvideo[ext=webm][height<=${quality}]+bestaudio[ext=webm]/best[ext=webm]/best`;
+      formatStr = `bestvideo[ext=webm][height<=${quality}]+bestaudio[ext=webm]/best[ext=webm][height<=?${quality}]/best[height<=?${quality}]/best`;
       mergeFormat = 'webm';
     } else if (videoFormat === 'mkv') {
-      formatStr = `bestvideo[height<=${quality}]+bestaudio/best`;
+      formatStr = `bestvideo[height<=${quality}]+bestaudio/best[height<=?${quality}]/best`;
       mergeFormat = 'mkv';
     } else {
-      formatStr = `bestvideo[height<=${quality}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${quality}][ext=mp4]/best`;
+      formatStr = `bestvideo[height<=${quality}][ext=mp4]+bestaudio[ext=m4a]/best[height<=?${quality}][ext=mp4]/best[height<=?${quality}]/best`;
       mergeFormat = 'mp4';
     }
     
@@ -236,6 +267,7 @@ if (ipcMain) {
   }
 
   args.push(
+    '--no-playlist', // clip this video, not every video of the list the link came from
     '--download-sections', sectionStr,
     '--force-keyframes-at-cuts',
     '-o', outPath,
@@ -246,7 +278,7 @@ if (ipcMain) {
     args.push('--ffmpeg-location', ctx.localBinDir);
   }
 
-  args.push(url);
+  args.push('--', url);
   const finalArgs = await ctx.appendYtDlpCookieArgs(args);
 
   const send = (channel, payload) => {
@@ -260,40 +292,40 @@ if (ipcMain) {
   const ytProcess = spawn(ytDlpPath, finalArgs);
   ctx.registerYtDlpProcess(ytProcess);
   const throttledProgress = ctx.createThrottledProgressSender(win, 'download-progress', 50);
+  const output = createOutputTracker();
   let finalPath = '';
 
   ytProcess.on('error', (err) => {
     throttledProgress.flush();
     send('download-error', `[CLIP ${isAudio ? 'AUDIO' : 'VIDEO'}] Failed to start yt-dlp: ${err.message}`);
   });
-  ytProcess.stdout.on('data', (data) => {
-    const text = data.toString();
-    throttledProgress.push(text);
-    const lines = text.split('\n');
-    for (const line of lines) {
-      const destMatch = line.match(/Destination:\s*(.+)/);
-      if (destMatch) {
-        const filePath = destMatch[1].trim();
-        if (!filePath.endsWith('.part') && 
-            !filePath.endsWith('.ytdl') && 
-            !/\.f\d+\.[^.]+$/.test(filePath)) {
-          finalPath = filePath;
-        }
-      }
-      const mergeMatch = line.match(/Merging formats into "(.+)"/);
-      if (mergeMatch) finalPath = mergeMatch[1].trim();
-      const existMatch = line.match(/\[download\]\s+(.+)\s+has already been downloaded/);
-      if (existMatch) finalPath = existMatch[1].trim();
+  // FFmpeg fetches the section, so there is no percentage: turn its time= stats into one and leave
+  // out the rest of its chatter.
+  const handleLine = (line) => {
+    const stats = parseFfmpegProgressLine(line);
+    if (stats) {
+      const progressLine = formatSectionProgressLine(stats, clipLength);
+      if (progressLine) throttledProgress.push(progressLine);
+    } else if (isYtDlpStatusLine(line)) {
+      throttledProgress.push(line.trim());
     }
+  };
+  const stdoutLines = createLineSplitter(handleLine);
+  const stderrLines = createLineSplitter(handleLine);
+  ytProcess.stdout.on('data', (data) => {
+    output.push(data);
+    stdoutLines.push(data);
   });
-  
-  ytProcess.stderr.on('data', (data) => throttledProgress.push(data.toString()));
+  ytProcess.stderr.on('data', stderrLines.push);
   
   ytProcess.on('close', (code, signal) => {
+    stdoutLines.end();
+    stderrLines.end();
     throttledProgress.flush();
     if (code === 0) {
-      finalPath = ctx.resolveFinalDownloadPath(finalPath, videoDir, downloadStartedAt);
-      send('download-complete', { type: isAudio ? 'clip-audio' : 'clip', url, status: 'Success', filePath: finalPath });
+      const finished = output.end();
+      finalPath = ctx.resolveFinalDownloadPath(finished.filePath, videoDir, downloadStartedAt);
+      send('download-complete', { type: isAudio ? 'clip-audio' : 'clip', url, status: 'Success', filePath: finalPath, alreadyExisted: finished.existed });
       if (ctx.settings.autoOpenFolder && finalPath) {
         ctx.openFolderOrRevealItem(finalPath);
       }

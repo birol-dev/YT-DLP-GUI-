@@ -92,7 +92,7 @@
           <div class="card">
             <div class="card-header">
               <h2 class="card-title">Download Video</h2>
-              <p id="video-card-desc" class="card-description">Downloads H.264 MP4 format specifically for AE compatibility.</p>
+              <p id="video-card-desc" class="card-description">Downloads MP4 (H.264 / AAC), ready for After Effects and Premiere Pro. YouTube has H.264 up to 1080p; pick MKV in Settings for 1440p and 4K.</p>
             </div>
             <div class="card-content">
               <div class="form-group">
@@ -1677,7 +1677,7 @@
                         </div>
                         <div class="cmp-field">
                           <label for="compress-max-height">Max resolution</label>
-                          <select id="compress-max-height" title="Downscale the video so its height fits this cap. Never upscales.">
+                          <select id="compress-max-height" title="Downscales to this resolution at most (1080p is 1920x1080, or 1080x1920 for vertical video). Never upscales.">
                             <option value="0">Source</option>
                             <option value="2160">2160p (4K)</option>
                             <option value="1440">1440p</option>
@@ -2094,6 +2094,10 @@
                 <button id="btn-open-instagram-dir" class="btn" style="background-color: hsl(var(--secondary)); color: hsl(var(--secondary-foreground)); border: 1px solid hsl(var(--border)); height: 2rem; font-size: 0.75rem; display: inline-flex; align-items: center; padding: 0 0.75rem;">
                   <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 6px;"><rect width="20" height="20" x="2" y="2" rx="5" ry="5"/><path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z"/><line x1="17.5" x2="17.51" y1="6.5" y2="6.5"/></svg>
                   Open Instagram Folder
+                </button>
+                <button id="btn-clear-recents" class="btn" style="background-color: hsl(var(--secondary)); color: hsl(var(--secondary-foreground)); border: 1px solid hsl(var(--border)); height: 2rem; font-size: 0.75rem; display: inline-flex; align-items: center; padding: 0 0.75rem;" title="Empties this list. The downloaded files stay where they are.">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 6px;"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                  Clear List
                 </button>
               </div>
             </div>

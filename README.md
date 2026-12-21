@@ -8,7 +8,7 @@ A premium, open-source desktop application that wraps the powerful `yt-dlp` comm
 
 ## Key Features
 
-- 🎥 **High-Quality Video Downloads**: Download up to the **Max Quality** you pick into MP4 (H.264 video + AAC audio, the default, pre-optimized for Adobe Premiere/After Effects), MKV (best available video + audio in any codec), or WebM (VP9 + Opus).
+- 🎥 **High-Quality Video Downloads**: Download up to the **Max Quality** you pick into MP4 (H.264 video + AAC audio, the default, pre-optimized for Adobe Premiere/After Effects; YouTube has H.264 up to 1080p), or into MKV (best available video + audio in any codec) and WebM (VP9 + Opus) for up to 4K.
 - 🎵 **Variable Bitrate & Lossless Audio Extraction**: Extract audio streams directly to MP3 (LAME V0, the highest-quality VBR setting), M4A (AAC), FLAC (lossless compressed), or WAV (uncompressed 16-bit PCM at the source sample rate) via `ffmpeg`.
 - 💬 **Subtitle Extraction**: Download uploaded and auto-generated YouTube captions for one language (or every language) without downloading the video itself.
 - 📸 **Instagram Downloads**: Save Reels, posts, and IGTV videos as video, or extract their audio, in your preferred format.

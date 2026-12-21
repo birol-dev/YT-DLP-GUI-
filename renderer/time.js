@@ -61,7 +61,8 @@ export function hhmmssToSecondsWithMs(str) {
   }
   
   const ms = parseInt(msStr.padEnd(3, '0').slice(0, 3), 10) / 1000;
-  return seconds + ms;
+  const total = seconds + ms;
+  return isNaN(total) ? 0 : total; // text that is not a time counts as the start, like hhmmssToSeconds
 }
 
 /** Shared slider math used by clipper, divider, and gif timelines. */

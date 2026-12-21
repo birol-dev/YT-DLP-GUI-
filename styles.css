@@ -60,10 +60,17 @@ body {
 }
 
 nav {
-  padding: 0 0.75rem;
+  padding: 0 0.75rem 0.75rem;
   display: flex;
   flex-direction: column;
   gap: 0.25rem;
+  /* On a low window the last entries stay reachable by scrolling. */
+  min-height: 0;
+  overflow-y: auto;
+}
+
+nav .nav-btn {
+  flex-shrink: 0;
 }
 
 .nav-btn {
@@ -573,7 +580,7 @@ option {
 #clipper-tab .ytdlp-channel-hint,
 #divider-tab .ytdlp-channel-hint {
   margin-top: 0;
-  margin-bottom: 0;
+  margin-bottom: 1rem;
 }
 
 .badge {
@@ -583,6 +590,11 @@ option {
   font-weight: 600;
   background-color: hsl(var(--secondary));
   color: hsl(var(--secondary-foreground));
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 /* Custom Scrollbar */

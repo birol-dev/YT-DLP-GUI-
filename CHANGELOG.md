@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Add a **Clear List** button to Recents. It empties the list only; the files stay.
+- The download-complete card says **Already Downloaded** when yt-dlp found the file on disk and saved nothing new.
+
+### Changed
+- **Resolution caps now limit the short side**, so "1080p" means 1920x1080 or 1080x1920. Vertical videos keep their detail: the Instagram Reels preset used to shrink a 1080x1920 clip to 608x1080.
+- **Convert only** keeps every audio and subtitle track the container can hold. Tracks that do not fit are re-encoded or listed as left out; before, all but the first audio track and all subtitles were dropped silently.
+- A tight size target lowers the audio bitrate (down to 48 kbps) before giving up, so more long videos fit under Discord's 10 MB.
+- The in-app browser refuses camera, microphone, location and notification requests, which it used to grant to every site, and reports the Chrome version it is really built on.
+- Links in the app open in your browser, a second copy of the app focuses the first, and the window has a minimum size.
+- The Clipper keeps only its 10 newest remuxed previews on disk.
+
+### Fixed
+- **Downloads**
+  - Non-English titles no longer break Open Folder, Play and Copy Path on Windows (yt-dlp's output is now read as UTF-8).
+  - A second post from the same Instagram account no longer returns the first one. File names now end in the post id.
+  - Clips, Divider imports and Music Finder scans take one video when the link also names a playlist.
+  - The chosen quality also applies to sites that only offer combined formats.
+  - A yt-dlp call that times out is stopped completely instead of leaving a process behind.
+- **Video Clipper**: downloads the video that is loaded, even if the link box was edited since; shows real progress; refuses an empty range; works with direct video links that report no length.
+- **Video Divider**: a second cut of the same video no longer overwrites the first; precise cuts far into a long video start right away; the "imported" message stays visible.
+- **Compress**
+  - The estimate, summary and bitrate follow crop and rotation, and a trimmed Convert only estimate covers the kept part.
+  - Previews use the bitrate of the finished file in size mode, and work for VP8, ProRes and TrueHD sources in Convert only.
+  - Fix jobs that failed on mono Opus above 256 kbps, on MP4 subtitles copied to MKV, and on a crop larger than the picture.
+  - A cover image stored before the video is no longer compressed instead of it.
+  - Reopening Compare quickly no longer shows the previous pair.
+- **Settings**: a picked cookies.txt is saved, a damaged settings file is kept as `settings.json.damaged` instead of being overwritten, and saving no longer starts yt-dlp twice each time.
+- **Setup and updates**: FFmpeg can be updated while it is encoding (the update used to be skipped but reported as done), a download that drops halfway reports an error instead of waiting forever, Windows user names with an apostrophe work, and no update check runs when automatic updates are off.
+- GIFs are no longer wider than the source, a time field with invalid text counts as 0, and a damaged Recents list no longer stops the app from starting.
+- Website: correct the "H.264 up to 4K" claim (YouTube has H.264 up to 1080p) and complete the privacy page.
+
+### Internal
+- Move yt-dlp output parsing into `src/main/ytdlp-output.js` and add `test/quality-sweep.test.js`. The Compress tests now compare estimates with real FFmpeg output.
+
 ## [1.11.0] - 2026-11-18
 
 ### Added
