@@ -14,7 +14,7 @@ YT-DLP GUI is an MIT-licensed Electron app for Windows (installer), macOS and Li
 
 ## Tools (one tab each)
 
-- Video: YouTube videos and whole playlists up to 4K; MP4 (H.264/AAC, default), MKV or WebM. Other links are passed to yt-dlp, which supports many more sites
+- Video: YouTube videos and whole playlists; MP4 (H.264/AAC, default, up to 1080p because YouTube has no H.264 above that), or MKV and WebM up to 4K. Other links are passed to yt-dlp, which supports many more sites
 - Audio: MP3 (LAME V0), M4A, WAV (16-bit PCM) or FLAC
 - Subtitles: SRT or VTT in one language or all available, without downloading the video
 - Instagram: Reels and posts as MP4, or audio as MP3
@@ -44,4 +44,4 @@ Free. MIT License. No subscription. See https://ytdlpgui.birol.tech/pricing.md
 
 ## Version
 
-1.11.0 (released November 18, 2026). This file was updated November 18, 2026.
+1.12.0 (released December 21, 2026). This file was updated December 21, 2026.

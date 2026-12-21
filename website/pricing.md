@@ -1,8 +1,8 @@
 # Pricing: YT-DLP GUI
 
 - HTML page: https://ytdlpgui.birol.tech/pricing.html
-- Last updated: 2026-11-18
-- Current version: 1.11.0
+- Last updated: 2026-12-21
+- Current version: 1.12.0
 
 ## Summary
 
@@ -13,7 +13,7 @@
 ## What's included (free)
 
 - Unlimited local downloads via yt-dlp
-- Video (up to 4K), audio, subtitles, Instagram, Twitch VODs, Video Clipper, Video Divider, Video to GIF and Music Finder
+- Video (up to 4K), audio, subtitles, Instagram, Twitch VODs, Compress, Video Clipper, Video Divider, Video to GIF and Music Finder
 - Automatic install and updates of yt-dlp and FFmpeg
 - Recents history, custom save folders, six accent themes
 - Windows installer from GitHub Releases; macOS and Linux via source build
