@@ -20,44 +20,40 @@ export function updateTerminalVisibility(tabId) {
 
 navBtns.forEach(btn => {
   btn.addEventListener('click', () => {
+    const tabId = btn.dataset.tab;
+    const targetTab = document.getElementById(tabId);
+    if (!targetTab) return;
+
     navBtns.forEach(b => b.classList.remove('active'));
     tabContents.forEach(c => c.classList.remove('active'));
 
     btn.classList.add('active');
-    document.getElementById(btn.dataset.tab).classList.add('active');
+    targetTab.classList.add('active');
     
-    // Pause video player if switching tabs
-    const player = document.getElementById('clipper-video-player');
-    if (player && typeof player.pause === 'function') {
-      player.pause();
-    }
-    const dividerPlayer = document.getElementById('divider-video-player');
-    if (dividerPlayer && typeof dividerPlayer.pause === 'function') {
-      dividerPlayer.pause();
-    }
-    const twitchPlayer = document.getElementById('twitch-video-player');
-    if (twitchPlayer && typeof twitchPlayer.pause === 'function') {
-      twitchPlayer.pause();
+    // Pause video players if switching tabs
+    for (const id of ['clipper-video-player', 'divider-video-player', 'twitch-video-player', 'gif-video-player']) {
+      const player = document.getElementById(id);
+      if (player && typeof player.pause === 'function') {
+        player.pause();
+      }
     }
     document.querySelectorAll('#compress-tab video').forEach((v) => {
       if (typeof v.pause === 'function') v.pause();
     });
-    const gifPlayer = document.getElementById('gif-video-player');
-    if (gifPlayer && typeof gifPlayer.pause === 'function') {
-      gifPlayer.pause();
-    }
     
     // Toggle terminal visibility
-    updateTerminalVisibility(btn.dataset.tab);
+    updateTerminalVisibility(tabId);
     
     // Toggle browser view visibility
-    if (btn.dataset.tab === 'browser-tab') {
-      setTimeout(() => {
+    if (tabId === 'browser-tab') {
+      requestAnimationFrame(() => {
         const bounds = getPlaceholderBounds();
         window.electronAPI.browserViewInit(bounds);
-      }, 50);
+      });
     } else {
       window.electronAPI.browserViewHide();
     }
+
+    document.dispatchEvent(new CustomEvent('tab-activated', { detail: { tabId } }));
   });
 });

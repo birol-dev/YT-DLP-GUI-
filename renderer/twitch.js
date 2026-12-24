@@ -1,3 +1,4 @@
+import { createMediaPreviewHlsLoader, loadHlsJs } from './browser.js';
 import { appendLog, hideDownloadCompleteCard, startDownloadIndicator, validateUrlInput } from './download.js';
 import { state } from './state.js';
 import { formatBytes, hhmmssToSeconds, pointerToTime, secondsToHHMMSS, sliderPercents } from './time.js';
@@ -9,6 +10,7 @@ let twitchStartVal = 0;
 let twitchEndVal = 0;
 let isPreviewingTwitchSelection = false;
 let twitchLoadToken = 0;
+let activeTwitchHls = null;
 
 const TWITCH_PREFS_KEY = 'twitch-prefs';
 const MIN_SELECTION_SECONDS = 1;
@@ -233,7 +235,7 @@ function setTwitchRange(start, end) {
 }
 
 function isTwitchPlayerUsable() {
-  return !!twitchPlayer.getAttribute('src') && twitchPlayerError.style.display === 'none';
+  return (!!twitchPlayer.getAttribute('src') || !!activeTwitchHls) && twitchPlayerError.style.display === 'none';
 }
 
 function getTwitchPlayheadTime(fallback) {
@@ -268,6 +270,10 @@ function stopTwitchPreviewState() {
 
 function resetTwitchPlayer() {
   stopTwitchPreviewState();
+  if (activeTwitchHls) {
+    try { activeTwitchHls.destroy(); } catch { /* ignore */ }
+    activeTwitchHls = null;
+  }
   try { twitchPlayer.pause(); } catch { /* ignore */ }
   twitchPlayer.removeAttribute('src');
   try { twitchPlayer.load(); } catch { /* ignore */ }
@@ -346,10 +352,36 @@ async function loadTwitchVod() {
   if (info.previewUrl) {
     // Mute by default: missing audio devices must not kill video decode.
     twitchPlayer.muted = true;
-    twitchPlayer.src = info.previewUrl;
-    twitchPlayer.load();
-    if (initialStart > 0) {
-      twitchPlayer.addEventListener('loadedmetadata', () => seekTwitchPlayer(initialStart), { once: true });
+    const isHls = String(info.previewUrl).toLowerCase().includes('.m3u8');
+    if (isHls) {
+      loadHlsJs().then(() => {
+        if (token !== twitchLoadToken) return;
+        if (!window.Hls || !window.Hls.isSupported()) {
+          twitchPlayerError.style.display = 'flex';
+          return;
+        }
+        activeTwitchHls = new window.Hls({
+          loader: createMediaPreviewHlsLoader(window.Hls, url)
+        });
+        activeTwitchHls.loadSource(info.previewUrl);
+        activeTwitchHls.attachMedia(twitchPlayer);
+        activeTwitchHls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+          if (token === twitchLoadToken && initialStart > 0) seekTwitchPlayer(initialStart);
+        });
+        activeTwitchHls.on(window.Hls.Events.ERROR, (_ev, data) => {
+          if (token === twitchLoadToken && data && data.fatal) {
+            twitchPlayerError.style.display = 'flex';
+          }
+        });
+      }).catch(() => {
+        if (token === twitchLoadToken) twitchPlayerError.style.display = 'flex';
+      });
+    } else {
+      twitchPlayer.src = info.previewUrl;
+      twitchPlayer.load();
+      if (initialStart > 0) {
+        twitchPlayer.addEventListener('loadedmetadata', () => seekTwitchPlayer(initialStart), { once: true });
+      }
     }
   } else {
     twitchPlayerError.style.display = 'flex';

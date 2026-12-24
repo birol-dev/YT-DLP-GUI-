@@ -38,6 +38,16 @@ let cancelAllBtn = null;
 let confirmTimer = null;
 const rows = new Map();
 const dragBindings = new WeakMap();
+const reportedJobs = new Set();
+
+function formatSizeMB(bytes) {
+  const num = Number(bytes);
+  if (!Number.isFinite(num) || num <= 0) return '--';
+  if (num < 1000) return `${Math.round(num)} B`;
+  if (num < 1000000) return `${(num / 1000).toFixed(1)} KB`;
+  if (num < 1000000000) return `${(num / 1000000).toFixed(1)} MB`;
+  return `${(num / 1000000000).toFixed(2)} GB`;
+}
 
 /* ------------------------------- helpers -------------------------------- */
 
@@ -207,7 +217,14 @@ function handleRowAction(action, entry, btn) {
       break;
     case 'compare':
       if (job.inputPath && job.outputPath) {
-        compressBus.openCompare({ originalPath: job.inputPath, compressedPath: job.outputPath, startSeconds: job.sourceStart || 0, speedFactor: job.speedFactor || 1 });
+        compressBus.openCompare({
+          originalPath: job.inputPath,
+          compressedPath: job.outputPath,
+          originalSize: job.inputSize || 0,
+          compressedSize: job.outputSize || 0,
+          startSeconds: job.sourceStart || 0,
+          speedFactor: job.speedFactor || 1
+        });
       }
       break;
     case 'copy-path': {
@@ -296,6 +313,7 @@ function createRow(job) {
     sourceEl: el.querySelector('.cmpq-source'),
     statusEl: el.querySelector('.cmpq-status'),
     summaryEl: el.querySelector('.cmpq-summary'),
+    progressEl: el.querySelector('.cmpq-progress'),
     fillEl: el.querySelector('.cmpq-progress-fill'),
     percentEl: el.querySelector('.cmpq-percent'),
     passEl: el.querySelector('.cmpq-pass'),
@@ -306,12 +324,37 @@ function createRow(job) {
     actionsEl: el.querySelector('.cmpq-actions'),
     dragEl: el.querySelector('.cmpq-drag'),
     actionsKey: '',
+    lastRowKey: '',
     status: ''
   };
   return entry;
 }
 
+function rowRenderKey(job) {
+  return [
+    job.status,
+    Math.round((Number(job.percent) || 0) * 10),
+    job.pass || 0,
+    job.passes || 0,
+    Math.round(Number(job.fps) || 0),
+    Number(job.speed || 0).toFixed(2),
+    Math.floor(Number(job.etaSeconds) || 0),
+    job.summary || '',
+    job.outputPath || '',
+    job.inputSize || 0,
+    job.outputSize || 0,
+    job.error || '',
+    job.source || ''
+  ].join('|');
+}
+
 function updateRow(entry, job) {
+  const key = rowRenderKey(job);
+  if (entry.lastRowKey === key) {
+    entry.job = job;
+    return;
+  }
+  entry.lastRowKey = key;
   const prevStatus = entry.status;
   entry.job = job;
   entry.status = job.status;
@@ -336,11 +379,10 @@ function updateRow(entry, job) {
   const shownPercent = job.status === 'done' ? 100 : percent;
   entry.fillEl.style.width = `${shownPercent}%`;
   entry.fillEl.classList.toggle('is-done', job.status === 'done');
-  entry.fillEl.classList.toggle('is-indeterminate', job.status === 'running' && percent === 0 && !job.pass);
+  entry.fillEl.classList.toggle('is-indeterminate', job.status === 'running' && percent === 0);
   entry.percentEl.textContent = `${Math.round(percent)} %`;
   // A queued job has no progress yet; the status pill already says "Queued".
-  const progressRow = entry.fillEl.closest('.cmpq-progress') || entry.fillEl.parentElement;
-  if (progressRow) progressRow.hidden = job.status === 'queued';
+  if (entry.progressEl) entry.progressEl.hidden = job.status === 'queued';
   entry.percentEl.hidden = job.status === 'queued';
 
   const passes = Number(job.passes) || 0;
@@ -353,12 +395,14 @@ function updateRow(entry, job) {
   }
 
   const stats = [];
-  const fps = Number(job.fps);
-  if (Number.isFinite(fps) && fps > 0) stats.push(`${Math.round(fps)} fps`);
-  const speed = Number(job.speed);
-  if (Number.isFinite(speed) && speed > 0) stats.push(`${speed.toFixed(2)}×`);
-  const eta = formatEta(job.etaSeconds);
-  if (job.status === 'running' && eta) stats.push(`ETA ${eta}`);
+  if (job.status === 'running') {
+    const fps = Number(job.fps);
+    if (Number.isFinite(fps) && fps > 0) stats.push(`${Math.round(fps)} fps`);
+    const speed = Number(job.speed);
+    if (Number.isFinite(speed) && speed > 0) stats.push(`${speed.toFixed(2)}×`);
+    const eta = formatEta(job.etaSeconds);
+    if (eta) stats.push(`ETA ${eta}`);
+  }
   entry.statsEl.textContent = stats.join(' · ');
 
   if (job.status === 'done' && Number(job.inputSize) > 0 && Number(job.outputSize) > 0) {
@@ -366,8 +410,8 @@ function updateRow(entry, job) {
     const sign = saved >= 0 ? '−' : '+';
     entry.sizesEl.hidden = false;
     entry.sizesEl.textContent = saved === 0
-      ? `${formatBytes(job.inputSize)} → ${formatBytes(job.outputSize)} (same size)`
-      : `${formatBytes(job.inputSize)} → ${formatBytes(job.outputSize)} (${sign}${Math.abs(saved)} %)`;
+      ? `${formatSizeMB(job.inputSize)} → ${formatSizeMB(job.outputSize)} (same size)`
+      : `${formatSizeMB(job.inputSize)} → ${formatSizeMB(job.outputSize)} (${sign}${Math.abs(saved)} %)`;
     entry.sizesEl.dataset.saved = String(saved);
     entry.sizesEl.classList.toggle('is-shrunk', saved > 0);
   } else {
@@ -478,9 +522,14 @@ function renderJobs(jobs) {
 }
 
 function updateHeader(jobs) {
-  const running = jobs.filter((job) => job.status === 'running').length;
-  const queued = jobs.filter((job) => job.status === 'queued').length;
-  const finished = jobs.filter((job) => job.status === 'done' || job.status === 'failed' || job.status === 'cancelled').length;
+  let running = 0;
+  let queued = 0;
+  let finished = 0;
+  for (const job of jobs) {
+    if (job.status === 'running') running += 1;
+    else if (job.status === 'queued') queued += 1;
+    else if (job.status === 'done' || job.status === 'failed' || job.status === 'cancelled') finished += 1;
+  }
 
   let label = 'Empty';
   if (running > 0 && queued > 0) label = `${running} running · ${queued} queued`;
@@ -527,6 +576,10 @@ if (window.electronAPI.onCompressJobDone) {
         playSuccessChime();
       } catch (_) { /* audio is optional */ }
     }
-    saveRecent(job.outputPath, 'compress', job.outputPath);
+    if (!reportedJobs.has(job.id)) {
+      reportedJobs.add(job.id);
+      if (reportedJobs.size > 500) reportedJobs.delete(reportedJobs.keys().next().value);
+      saveRecent(job.outputPath, 'compress', job.outputPath);
+    }
   });
 }

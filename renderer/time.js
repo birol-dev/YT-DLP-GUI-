@@ -7,7 +7,8 @@ export function secondsToHHMMSS(totalSeconds) {
 }
 
 export function hhmmssToSeconds(str) {
-  const parts = str.split(':');
+  if (!str) return 0;
+  const parts = String(str).trim().split(':');
   let seconds = 0;
   if (parts.length === 3) {
     seconds += parseInt(parts[0], 10) * 3600;
@@ -19,7 +20,7 @@ export function hhmmssToSeconds(str) {
   } else if (parts.length === 1) {
     seconds += parseFloat(parts[0]);
   }
-  return isNaN(seconds) ? 0 : seconds;
+  return isNaN(seconds) || seconds < 0 ? 0 : seconds;
 }
 
 export function secondsToHHMMSSWithMs(totalSeconds) {
@@ -34,7 +35,8 @@ export function secondsToHHMMSSWithMs(totalSeconds) {
 }
 
 export function formatBytes(bytes) {
-  if (!bytes || isNaN(bytes)) return '--';
+  if (bytes == null || isNaN(bytes) || bytes < 0) return '--';
+  if (bytes === 0) return '0 Bytes';
   if (bytes < 1024) return bytes + ' Bytes';
   if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KB';
   if (bytes < 1073741824) return (bytes / 1048576).toFixed(1) + ' MB';

@@ -51,11 +51,12 @@ function classifyTwitchUrl(input) {
   const startSeconds = parseTwitchTimeParam(parsed.searchParams.get('t'));
 
   if (host === 'clips.twitch.tv') {
-    if (segments.length >= 1 && segments[0] !== 'embed') {
-      return { kind: 'clip', url: `https://clips.twitch.tv/${segments[0]}`, id: segments[0], startSeconds: 0 };
+    const seg0 = segments[0] || '';
+    if (segments.length >= 1 && seg0 !== 'embed' && seg0 !== 'create' && /^[A-Za-z0-9_-]{4,120}$/.test(seg0)) {
+      return { kind: 'clip', url: `https://clips.twitch.tv/${seg0}`, id: seg0, startSeconds: 0 };
     }
-    const embedClip = parsed.searchParams.get('clip');
-    if (embedClip) {
+    const embedClip = parsed.searchParams.get('clip') || '';
+    if (/^[A-Za-z0-9_-]{4,120}$/.test(embedClip)) {
       return { kind: 'clip', url: `https://clips.twitch.tv/${embedClip}`, id: embedClip, startSeconds: 0 };
     }
     return { kind: 'invalid', url: '', startSeconds: 0 };
@@ -66,19 +67,25 @@ function classifyTwitchUrl(input) {
     if (/^\d+$/.test(video)) {
       return { kind: 'vod', url: `https://www.twitch.tv/videos/${video}`, id: video, startSeconds };
     }
+    const clip = parsed.searchParams.get('clip') || '';
+    if (/^[A-Za-z0-9_-]{4,120}$/.test(clip)) {
+      return { kind: 'clip', url: `https://clips.twitch.tv/${clip}`, id: clip, startSeconds: 0 };
+    }
     return { kind: 'invalid', url: '', startSeconds: 0 };
   }
 
-  // twitch.tv/videos/<id>
-  if (segments[0] === 'videos' && /^\d+$/.test(segments[1] || '')) {
-    return { kind: 'vod', url: `https://www.twitch.tv/videos/${segments[1]}`, id: segments[1], startSeconds };
+  // twitch.tv/videos/<id> or twitch.tv/videos/v<id>
+  if (segments[0] === 'videos' && /^v?\d+$/.test(segments[1] || '')) {
+    const vid = segments[1].replace(/^v/i, '');
+    return { kind: 'vod', url: `https://www.twitch.tv/videos/${vid}`, id: vid, startSeconds };
   }
-  // twitch.tv/<channel>/v/<id> and twitch.tv/<channel>/video/<id>
-  if ((segments[1] === 'v' || segments[1] === 'video') && /^\d+$/.test(segments[2] || '')) {
-    return { kind: 'vod', url: `https://www.twitch.tv/videos/${segments[2]}`, id: segments[2], startSeconds };
+  // twitch.tv/<channel>/v/<id>, twitch.tv/<channel>/video/<id>, twitch.tv/<channel>/videos/<id>
+  if ((segments[1] === 'v' || segments[1] === 'video' || segments[1] === 'videos') && /^v?\d+$/.test(segments[2] || '')) {
+    const vid = segments[2].replace(/^v/i, '');
+    return { kind: 'vod', url: `https://www.twitch.tv/videos/${vid}`, id: vid, startSeconds };
   }
   // twitch.tv/<channel>/clip/<slug>
-  if (segments[1] === 'clip' && segments[2]) {
+  if (segments[1] === 'clip' && /^[A-Za-z0-9_-]{4,120}$/.test(segments[2] || '')) {
     return { kind: 'clip', url: `https://clips.twitch.tv/${segments[2]}`, id: segments[2], startSeconds: 0 };
   }
   if (segments.length >= 1) {
@@ -131,21 +138,28 @@ function buildTwitchQualities(parsed) {
 
 function findTwitchAudioFormat(parsed) {
   const formats = (parsed && Array.isArray(parsed.formats)) ? parsed.formats : [];
-  const audio = formats.find((f) => f && f.format_id && f.url && f.vcodec === 'none' && f.acodec && f.acodec !== 'none');
-  return audio ? { id: String(audio.format_id), tbr: Number(audio.tbr) || 0 } : null;
+  const audios = formats.filter((f) => f && f.format_id && f.url && f.vcodec === 'none' && f.acodec && f.acodec !== 'none');
+  if (audios.length === 0) return null;
+  audios.sort((a, b) => (Number(b.tbr) || 0) - (Number(a.tbr) || 0));
+  const best = audios[0];
+  return { id: String(best.format_id), tbr: Number(best.tbr) || 0 };
 }
 
 /** Lightweight rendition for the in-app preview player (closest to 480p). */
 function pickTwitchPreviewUrl(parsed) {
   const formats = (parsed && Array.isArray(parsed.formats)) ? parsed.formats : [];
-  const candidates = formats.filter((f) => isVideoFormat(f) && String(f.url).startsWith('http'));
-  if (candidates.length === 0) return (parsed && typeof parsed.url === 'string') ? parsed.url : '';
+  const candidates = formats.filter((f) => isVideoFormat(f) && /^https?:\/\//i.test(String(f.url)));
+  if (candidates.length === 0) {
+    return (parsed && typeof parsed.url === 'string' && /^https?:\/\//i.test(parsed.url)) ? parsed.url : '';
+  }
 
   const withAudio = candidates.filter((f) => f.acodec !== 'none');
   const pool = withAudio.length > 0 ? withAudio : candidates;
   const sorted = [...pool].sort((a, b) => {
-    const da = Math.abs((Number(a.height) || 0) - 480);
-    const db = Math.abs((Number(b.height) || 0) - 480);
+    const ha = Number(a.height) || 0;
+    const hb = Number(b.height) || 0;
+    const da = ha > 0 ? Math.abs(ha - 480) : Infinity;
+    const db = hb > 0 ? Math.abs(hb - 480) : Infinity;
     return (da - db) || ((Number(a.fps) || 0) - (Number(b.fps) || 0));
   });
   return sorted[0].url;
@@ -178,16 +192,20 @@ function secondsToFileStamp(totalSeconds) {
  */
 function resolveTwitchRange({ startTime, endTime, duration }) {
   const total = Math.max(0, Number(duration) || 0);
-  let start = Math.max(0, Math.floor(Number(startTime) || 0));
-  let end = Number(endTime);
-  if (!Number.isFinite(end) || end <= 0) end = total;
-  end = Math.ceil(end);
+  const rawStart = Math.max(0, Math.floor(Number(startTime) || 0));
+  const rawEnd = Number(endTime);
+  if (Number.isFinite(rawEnd) && rawEnd > 0 && rawStart >= Math.ceil(rawEnd)) {
+    throw new Error('End time must be after start time.');
+  }
+
+  let start = rawStart;
+  let end = (!Number.isFinite(rawEnd) || rawEnd <= 0) ? total : Math.ceil(rawEnd);
   if (total > 0) {
     end = Math.min(end, Math.ceil(total));
     start = Math.min(start, Math.max(0, end - 1));
   }
 
-  const coversEverything = start <= 0 && (total <= 0 || end >= Math.floor(total));
+  const coversEverything = start <= 0 && (total > 0 ? end >= Math.ceil(total) : end <= 0);
   if (coversEverything || end <= start) {
     return { isSection: false, start: 0, end: total, length: total };
   }
@@ -245,7 +263,8 @@ function buildTwitchDownloadArgs(options) {
 
   if (range.isSection) {
     args.push('--download-sections', `*${range.start}-${range.end}`);
-    if (precise) args.push('--force-keyframes-at-cuts');
+    args.push('--downloader-args', 'ffmpeg_i:-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5');
+    if (precise && !isAudio) args.push('--force-keyframes-at-cuts');
   } else {
     const safeFragments = ALLOWED_FRAGMENTS.includes(Number(fragments)) ? Number(fragments) : 8;
     args.push('--concurrent-fragments', String(safeFragments));
@@ -257,15 +276,16 @@ function buildTwitchDownloadArgs(options) {
     if (range.isSection) args.push('--no-embed-chapters');
   }
 
+  const cleanOutDir = String(outDir).replace(/[\\/]+$/, '');
   const rangeSuffix = range.isSection
     ? ` (${secondsToFileStamp(range.start)}-${secondsToFileStamp(range.end)})`
     : '';
   const template = `%(uploader|Twitch)s - %(title).100B [%(id)s]${rangeSuffix}.%(ext)s`;
-  args.push('-o', `${outDir}${pathSep}${template}`, '--no-mtime');
+  args.push('-o', `${cleanOutDir}${pathSep}${template}`, '--no-mtime');
 
   if (printToFile) args.push('--print-to-file', 'after_move:filepath', printToFile);
 
-  args.push(classified.url);
+  args.push('--', classified.url);
   return { args, range, isAudio, outputExt, url: classified.url };
 }
 
@@ -283,12 +303,15 @@ function parseFfmpegProgressLine(line) {
   const seconds = ffmpegClockToSeconds(timeMatch[1]);
   if (!Number.isFinite(seconds)) return null;
 
-  const sizeMatch = text.match(/\bL?size=\s*(\d+(?:\.\d+)?)\s*(KiB|kB|MiB|GiB|B)\b/i);
-  const speedMatch = text.match(/\bspeed=\s*(\d+(?:\.\d+)?)x/);
+  const sizeMatch = text.match(/\bL?size=\s*(\d+(?:\.\d+)?)\s*(KiB|kB|KB|MiB|MB|GiB|GB|B)\b/i);
+  const speedMatch = text.match(/\bspeed=\s*(\d+(?:\.\d+)?(?:e[+-]?\d+)?)x/i);
   let sizeBytes = 0;
   if (sizeMatch) {
     const unit = sizeMatch[2].toLowerCase();
-    const factor = unit === 'gib' ? 1073741824 : unit === 'mib' ? 1048576 : (unit === 'kib' || unit === 'kb') ? 1024 : 1;
+    const factor = (unit === 'gib' || unit === 'gb') ? 1073741824
+      : (unit === 'mib' || unit === 'mb') ? 1048576
+      : (unit === 'kib' || unit === 'kb') ? 1024
+      : 1;
     sizeBytes = parseFloat(sizeMatch[1]) * factor;
   }
   return { seconds, sizeBytes, speed: speedMatch ? parseFloat(speedMatch[1]) : 0 };
@@ -341,13 +364,22 @@ function describeTwitchError(stderr) {
   if (/subscriber-only|only available to subscribers|must be logged into an account that has access/i.test(text)) {
     return 'This VOD is subscriber-only. Sign in to Twitch in the Browser tab (or set browser cookies in Settings) with an account that has access, then try again.';
   }
-  if (/does not exist|Video \d+ does not exist|404|not found/i.test(text)) {
+  if (/does not exist|Video \d+ does not exist|HTTP Error 404|not found/i.test(text)) {
     return 'This VOD was not found. It may have been deleted or expired (Twitch removes past broadcasts after 7–60 days).';
+  }
+  if (/HTTP Error 40[13]|Forbidden|Unauthorized/i.test(text)) {
+    return 'Access denied (HTTP 403/401). Sign in to Twitch in the Browser tab or configure browser cookies in Settings.';
+  }
+  if (/HTTP Error 429|Too Many Requests/i.test(text)) {
+    return 'Twitch rate-limited the request (HTTP 429). Please wait a moment and try again.';
+  }
+  if (/HTTP Error 410|Gone/i.test(text)) {
+    return 'This Twitch VOD or clip is no longer available (HTTP 410).';
   }
   if (/Unsupported URL/i.test(text)) {
     return 'Unsupported Twitch URL. Paste a VOD link like https://www.twitch.tv/videos/123456789 or a clip link.';
   }
-  if (/getaddrinfo|timed out|Unable to download|Connection (reset|refused)|network/i.test(text)) {
+  if (/getaddrinfo|timed out|Connection (reset|refused)|SSL|TLS|network/i.test(text)) {
     return 'Network error while contacting Twitch. Check your connection and try again.';
   }
   const errorLine = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => /^ERROR/i.test(l)).pop();

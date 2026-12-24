@@ -16,7 +16,11 @@ export function saveRecent(url, type, filePath) {
   const recents = getRecents();
   recents.unshift({ url, type, filePath, date: new Date().toLocaleString() });
   if (recents.length > 20) recents.pop();
-  localStorage.setItem('yt-recents', JSON.stringify(recents));
+  try {
+    localStorage.setItem('yt-recents', JSON.stringify(recents));
+  } catch (err) {
+    console.warn('Could not persist recents:', err);
+  }
   renderRecents();
 }
 
@@ -113,6 +117,7 @@ export function renderRecents() {
     return;
   }
   
+  const frag = document.createDocumentFragment();
   recents.forEach(item => {
     const li = document.createElement('li');
     li.className = 'recent-item';
@@ -127,7 +132,7 @@ export function renderRecents() {
     const thumbTitle = 'Click to reveal file · Double-click to open · Drag to import into Premiere Pro';
     let thumbnailHtml = '';
     if (videoId) {
-      thumbnailHtml = `<img src="https://img.youtube.com/vi/${escapeHtml(videoId)}/hqdefault.jpg" alt="Thumbnail" class="recent-thumbnail" draggable="false">`;
+      thumbnailHtml = `<img src="https://img.youtube.com/vi/${escapeHtml(videoId)}/hqdefault.jpg" alt="Thumbnail" class="recent-thumbnail" draggable="false" loading="lazy">`;
     } else if (itemType.startsWith('twitch') || itemUrl.includes('twitch.tv')) {
       thumbnailHtml = `<div class="recent-thumbnail">
         <svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2H3v16h5v4l4-4h5l4-4V2zm-10 9V7m5 4V7"/></svg>
@@ -165,8 +170,9 @@ export function renderRecents() {
       });
     }
 
-    list.appendChild(li);
+    frag.appendChild(li);
   });
+  list.appendChild(frag);
 }
 
 // Initial render

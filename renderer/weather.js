@@ -53,7 +53,9 @@ export async function geocodeCity(query) {
   if (firstPart.length >= 2 && firstPart !== trimmed) candidates.push(firstPart);
   try {
     for (const name of candidates) {
-      const res = await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(name)}&count=1&language=en&format=json`);
+      const res = await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(name)}&count=1&language=en&format=json`, {
+        signal: AbortSignal.timeout(8000)
+      });
       if (!res.ok) continue;
       const data = await res.json();
       const top = data && Array.isArray(data.results) ? data.results[0] : null;
@@ -146,18 +148,20 @@ export async function updateWeather() {
     lon = resolved.lon;
   } else if (!lat || !lon) {
     try {
-      const ipRes = await fetch('https://ipapi.co/json/');
-      const ipData = await ipRes.json();
-      if (ipData.latitude && ipData.longitude) {
-        lat = ipData.latitude;
-        lon = ipData.longitude;
-        if (ipData.city) {
-          const region = ipData.region ? `, ${ipData.region}` : '';
-          city = `${ipData.city}${region}`;
+      const ipRes = await fetch('https://ipapi.co/json/', { signal: AbortSignal.timeout(6000) });
+      if (ipRes.ok && (ipRes.headers.get('content-type') || '').includes('application/json')) {
+        const ipData = await ipRes.json();
+        if (ipData.latitude && ipData.longitude) {
+          lat = ipData.latitude;
+          lon = ipData.longitude;
+          if (ipData.city) {
+            const region = ipData.region ? `, ${ipData.region}` : '';
+            city = `${ipData.city}${region}`;
+          }
         }
       }
     } catch (err) {
-      console.error('IP Geolocation failed in updateWeather:', err);
+      console.warn('IP Geolocation failed in updateWeather:', err);
     }
     if (isStale()) return;
   }
@@ -206,7 +210,7 @@ export async function updateWeather() {
   // Try Open-Meteo first
   try {
     const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current_weather=true&temperature_unit=${tempFormat}&timezone=auto`;
-    const res = await fetch(url);
+    const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
     if (!res.ok) throw new Error(`HTTP error ${res.status}`);
     const data = await res.json();
     
@@ -225,7 +229,7 @@ export async function updateWeather() {
   // Fallback to wttr.in
   try {
     const url = `https://wttr.in/${lat},${lon}?format=j1`;
-    const res = await fetch(url);
+    const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
     if (!res.ok) throw new Error(`wttr.in error ${res.status}`);
     const data = await res.json();
 
@@ -316,7 +320,9 @@ export function saveCachedWeather(key, data) {
     timestamp: Date.now(),
     data: data
   };
-  localStorage.setItem(key, JSON.stringify(cache));
+  try {
+    localStorage.setItem(key, JSON.stringify(cache));
+  } catch (e) { /* ignore storage quota errors */ }
 }
 
 export function cleanExpiredWeatherCaches() {

@@ -89,8 +89,23 @@ async function migrateDefaultSessionCookiesToGuest() {
   }
 
   try {
-    fs.writeFileSync(markerPath, JSON.stringify({ migratedAt: new Date().toISOString(), copied }), 'utf8');
+    await fs.promises.writeFile(markerPath, JSON.stringify({ migratedAt: new Date().toISOString(), copied }), 'utf8');
   } catch (e) {}
+}
+
+let cachedGuestPageUrl = '';
+let cachedGuestParsedUrl = null;
+let guestSessionHooksInstalled = false;
+
+function updateCachedGuestPageUrl(url) {
+  if (url && url.startsWith('http')) {
+    cachedGuestPageUrl = url;
+    try {
+      cachedGuestParsedUrl = new URL(url);
+    } catch (e) {
+      cachedGuestParsedUrl = null;
+    }
+  }
 }
 
 // Resolves once the guest session is safe to use. Never rejects.
@@ -104,9 +119,13 @@ function ensureGuestSessionReady() {
 }
 
 function getGuestPageUrl() {
+  if (cachedGuestPageUrl) return cachedGuestPageUrl;
   if (guestBrowserView && !guestBrowserView.webContents.isDestroyed()) {
     const url = guestBrowserView.webContents.getURL();
-    if (url && url.startsWith('http')) return url;
+    if (url && url.startsWith('http')) {
+      updateCachedGuestPageUrl(url);
+      return url;
+    }
   }
   return '';
 }
@@ -125,6 +144,7 @@ function buildStreamRequestHeaders(pageUrl) {
 }
 
 function resolveGuestRequestOrigin(details) {
+  if (cachedGuestParsedUrl) return cachedGuestParsedUrl.origin;
   const pageUrl = getGuestPageUrl();
   if (pageUrl) {
     try {
@@ -195,10 +215,13 @@ function applyGuestBrowserHeaders(details, requestHeaders) {
   const topUrl = getGuestPageUrl();
   if (!topUrl) return requestHeaders;
 
-  let parsedPage;
+  const parsedPage = cachedGuestParsedUrl || (() => {
+    try { return new URL(topUrl); } catch (e) { return null; }
+  })();
+  if (!parsedPage) return requestHeaders;
+
   let parsedReq;
   try {
-    parsedPage = new URL(topUrl);
     parsedReq = new URL(details.url);
   } catch (e) {
     return requestHeaders;
@@ -321,10 +344,10 @@ function getEmbedFetchPatterns() {
   const patterns = [];
   for (const hint of EMBED_PROXY_HOSTS) {
     if (hint.includes('.')) {
-      patterns.push({ urlPattern: `*://${hint}/*`, requestStage: 'Request' });
-      patterns.push({ urlPattern: `*://*.${hint}/*`, requestStage: 'Request' });
+      patterns.push({ urlPattern: `*://${hint}/*`, requestStage: 'Request', resourceType: 'Document' });
+      patterns.push({ urlPattern: `*://*.${hint}/*`, requestStage: 'Request', resourceType: 'Document' });
     } else {
-      patterns.push({ urlPattern: `*://*${hint}*/*`, requestStage: 'Request' });
+      patterns.push({ urlPattern: `*://*${hint}*/*`, requestStage: 'Request', resourceType: 'Document' });
     }
   }
   return patterns;
@@ -353,72 +376,30 @@ function startEmbedIframeHydration(webContents) {
     const pageUrl = webContents.getURL();
     if (!pageUrl.startsWith('http')) return;
 
-    let targets = [];
     try {
-      targets = await webContents.executeJavaScript(`(() => {
+      await webContents.executeJavaScript(`(() => {
         const embedHints = ['vidrame', 'vidmoly', 'vidplay', 'close.video', 'rapidvid', 'streamtape', 'dood', 'filemoon'];
-        const results = [];
-        document.querySelectorAll('iframe').forEach((ifr, index) => {
+        document.querySelectorAll('iframe[data-src]').forEach((ifr) => {
           if (ifr.dataset.ytEmbedHydrated === '1') return;
           const dataSrc = (ifr.getAttribute('data-src') || '').trim();
           const src = (ifr.getAttribute('src') || '').trim();
-          const raw = dataSrc || src;
-          if (!raw || raw.startsWith('about:') || raw.startsWith('browser-proxy:')) return;
-          let absolute = raw;
-          try { absolute = new URL(raw, location.href).href; } catch (e) { return; }
+          if (!dataSrc || (src && !src.startsWith('about:'))) return;
+          let absolute = dataSrc;
+          try { absolute = new URL(dataSrc, location.href).href; } catch (e) { return; }
+          if (!/^https?:\\/\\//i.test(absolute)) return;
           const host = (() => { try { return new URL(absolute).hostname; } catch (e) { return ''; } })();
           if (!embedHints.some((hint) => host.includes(hint))) return;
-          const immediate = Boolean(dataSrc && (!src || src.startsWith('about:')));
-          results.push({ index, url: absolute, immediate });
-        });
-        return results;
-      })`);
-    } catch (e) {
-      return;
-    }
-
-    const now = Date.now();
-    for (const target of targets) {
-      const waitKey = `${target.index}:${target.url}`;
-      if (!target.immediate) {
-        if (!embedIframeFirstSeen.has(waitKey)) {
-          embedIframeFirstSeen.set(waitKey, now);
-        }
-        if (now - embedIframeFirstSeen.get(waitKey) < EMBED_SRCDOC_WAIT_MS) {
-          continue;
-        }
-      }
-
-      if (hydratedIframeUrls.has(target.url)) continue;
-
-      const html = await fetchEmbedDocument(target.url, pageUrl);
-      if (!html) continue;
-
-      const htmlJson = JSON.stringify(html);
-      try {
-        await webContents.executeJavaScript(`(() => {
-          const ifr = document.querySelectorAll('iframe')[${target.index}];
-          if (!ifr || ifr.dataset.ytEmbedHydrated === '1') return;
-          ifr.removeAttribute('src');
-          ifr.removeAttribute('data-src');
-          ifr.removeAttribute('sandbox');
-          ifr.srcdoc = ${htmlJson};
+          ifr.src = absolute;
           ifr.dataset.ytEmbedHydrated = '1';
-        })`);
-        hydratedIframeUrls.add(target.url);
-      } catch (e) {}
-    }
-  };
-
-  const resetHydration = () => {
-    hydratedIframeUrls.clear();
-    embedIframeFirstSeen.clear();
+        });
+      })`);
+    } catch (e) {}
   };
 
   let scanTimer = null;
   let remainingScans = 0;
 
-  const triggerScanCycle = (count = 5) => {
+  const triggerScanCycle = (count = 4) => {
     remainingScans = count;
     if (!scanTimer) {
       scan();
@@ -434,26 +415,17 @@ function startEmbedIframeHydration(webContents) {
     }
   };
 
-  webContents.on('did-finish-load', () => {
-    resetHydration();
-    triggerScanCycle(6);
-  });
-  webContents.on('did-navigate', resetHydration);
-  webContents.on('did-navigate-in-page', () => {
-    resetHydration();
-    triggerScanCycle(5);
-  });
-
+  webContents.on('did-finish-load', () => triggerScanCycle(4));
+  webContents.on('did-navigate-in-page', () => triggerScanCycle(3));
   webContents.once('destroyed', () => {
     if (scanTimer) clearInterval(scanTimer);
   });
-  triggerScanCycle(5);
+  triggerScanCycle(4);
 }
 
 function setupGuestNetworkHooks(webContents) {
   if (!webContents || webContents.isDestroyed()) return;
   const dbg = webContents.debugger;
-  let networkEnabled = false;
   let fetchEnabled = false;
 
   const onFetchPaused = async (event, method, params) => {
@@ -480,20 +452,10 @@ function setupGuestNetworkHooks(webContents) {
     if (!referer) return;
     try {
       if (!dbg.isAttached()) dbg.attach('1.3');
-      if (!networkEnabled) {
-        await dbg.sendCommand('Network.enable');
-        networkEnabled = true;
-      }
       if (!fetchEnabled) {
         await dbg.sendCommand('Fetch.enable', { patterns: getEmbedFetchPatterns() });
         fetchEnabled = true;
       }
-      await dbg.sendCommand('Network.setExtraHTTPHeaders', {
-        headers: {
-          Referer: referer,
-          'User-Agent': BROWSER_USER_AGENT
-        }
-      });
     } catch (e) {
       console.error('Guest network referer sync failed:', e.message);
     }
@@ -507,11 +469,30 @@ function setupGuestNetworkHooks(webContents) {
 }
 
 const MEDIA_EXTENSIONS = ['.mp4', '.mkv', '.mp3', '.aac', '.m3u8', '.mpd', '.webm', '.wav', '.ogg'];
+const STATIC_NON_MEDIA_EXTENSIONS = ['.ts', '.m4s', '.cmfv', '.cmfa', '.vtt', '.srt', '.js', '.css', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.woff2', '.woff', '.json', '.ico'];
 const MEDIA_MIME_TYPES = ['video/', 'audio/', 'application/x-mpegurl', 'application/vnd.apple.mpegurl', 'application/dash+xml'];
+const HEADERS_TO_REMOVE = new Set([
+  'x-frame-options',
+  'content-security-policy',
+  'cross-origin-resource-policy',
+  'cross-origin-embedder-policy',
+  'cross-origin-opener-policy'
+]);
 
 function isMedia(urlStr, contentType) {
   if (!urlStr) return false;
-  
+
+  if (contentType) {
+    const cType = contentType.toLowerCase();
+    if (cType.includes('video/mp2t')) return false;
+    if (cType.startsWith('text/') || cType.startsWith('image/') || cType.startsWith('font/') || cType.includes('application/javascript') || cType.includes('application/json')) {
+      return false;
+    }
+    for (let i = 0; i < MEDIA_MIME_TYPES.length; i++) {
+      if (cType.includes(MEDIA_MIME_TYPES[i])) return true;
+    }
+  }
+
   const qIdx = urlStr.indexOf('?');
   const hIdx = urlStr.indexOf('#');
   let endIdx = urlStr.length;
@@ -519,25 +500,41 @@ function isMedia(urlStr, contentType) {
   if (hIdx !== -1 && hIdx < endIdx) endIdx = hIdx;
   const cleanUrl = urlStr.slice(0, endIdx).toLowerCase();
 
-  if (cleanUrl.endsWith('.ts') || cleanUrl.endsWith('.ts/')) {
-    return false;
+  for (let i = 0; i < STATIC_NON_MEDIA_EXTENSIONS.length; i++) {
+    const ext = STATIC_NON_MEDIA_EXTENSIONS[i];
+    if (cleanUrl.endsWith(ext) || (ext === '.ts' && cleanUrl.endsWith('.ts/'))) return false;
   }
-  
+
   for (let i = 0; i < MEDIA_EXTENSIONS.length; i++) {
     if (cleanUrl.endsWith(MEDIA_EXTENSIONS[i])) return true;
   }
-  
-  if (contentType) {
-    const cType = contentType.toLowerCase();
-    if (cType.includes('video/mp2t')) {
-      return false;
-    }
-    for (let i = 0; i < MEDIA_MIME_TYPES.length; i++) {
-      if (cType.includes(MEDIA_MIME_TYPES[i])) return true;
-    }
-  }
-  
+
   return false;
+}
+
+const MAX_CONCURRENT_MEDIA_PROBES = 2;
+const MAX_QUEUED_MEDIA_PROBES = 8;
+let activeMediaProbeCount = 0;
+const pendingMediaProbes = [];
+
+function clearPendingMediaProbes() {
+  pendingMediaProbes.length = 0;
+}
+
+function enqueueMediaProbe(task) {
+  if (activeMediaProbeCount >= MAX_CONCURRENT_MEDIA_PROBES) {
+    if (pendingMediaProbes.length >= MAX_QUEUED_MEDIA_PROBES) return;
+    pendingMediaProbes.push(task);
+    return;
+  }
+  activeMediaProbeCount++;
+  Promise.resolve()
+    .then(task)
+    .finally(() => {
+      activeMediaProbeCount--;
+      const next = pendingMediaProbes.shift();
+      if (next) enqueueMediaProbe(next);
+    });
 }
 
 ipcMain.on('browser-view-init', async (event, bounds) => {
@@ -559,9 +556,8 @@ ipcMain.on('browser-view-init', async (event, bounds) => {
         partition: GUEST_BROWSER_PARTITION,
         nodeIntegration: false,
         contextIsolation: true,
-        sandbox: false,
-        webSecurity: false,
-        allowRunningInsecureContent: true,
+        sandbox: true,
+        webSecurity: true,
         autoplayPolicy: 'no-user-gesture-required'
       }
     });
@@ -590,13 +586,18 @@ ipcMain.on('browser-view-init', async (event, bounds) => {
     guestBrowserView.webContents.loadURL('https://www.google.com');
     
     const sendNav = (url) => {
+      updateCachedGuestPageUrl(url);
       // The renderer clears its visible sniffer list on every navigation; reset the dedupe cache with it
       // so media that was already seen is reported again after navigating away and back.
       ctx.detectedMediaUrlCache.clear();
+      clearPendingMediaProbes();
       if (!win.isDestroyed()) {
         win.webContents.send('browser-navigate', url);
       }
     };
+    guestBrowserView.webContents.on('did-start-navigation', (e, url, isInPlace, isMainFrame) => {
+      if (isMainFrame) updateCachedGuestPageUrl(url);
+    });
     guestBrowserView.webContents.on('did-navigate', (e, url) => sendNav(url));
     guestBrowserView.webContents.on('did-navigate-in-page', (e, url) => sendNav(url));
     
@@ -604,107 +605,109 @@ ipcMain.on('browser-view-init', async (event, bounds) => {
     setupGuestNetworkHooks(guestBrowserView.webContents);
     startEmbedIframeHydration(guestBrowserView.webContents);
     
-    guestSession.webRequest.onBeforeSendHeaders({ urls: ['*://*/*'] }, (details, callback) => {
-      const incomingHeaders = { ...details.requestHeaders };
-      if (getHeaderIgnoreCase(incomingHeaders, INTERNAL_FETCH_HEADER) !== undefined) {
-        // media-preview:// fetch: send exactly what the protocol handler built, minus the marker
-        deleteHeaderIgnoreCase(incomingHeaders, INTERNAL_FETCH_HEADER);
-        if (internalRequestIds.size >= 500) internalRequestIds.delete(internalRequestIds.values().next().value);
-        internalRequestIds.add(details.id);
-        callback({ requestHeaders: incomingHeaders });
-        return;
-      }
-      const requestHeaders = applyGuestBrowserHeaders(details, incomingHeaders);
-      callback({ requestHeaders });
-    });
-
-    guestSession.webRequest.onHeadersReceived({ urls: ['*://*/*'] }, (details, callback) => {
-      if (internalRequestIds.has(details.id)) {
-        callback({ cancel: false });
-        return;
-      }
-      const responseHeaders = { ...details.responseHeaders };
-      
-      // Remove blocking headers to allow embeds and standard playback
-      const headersToRemove = [
-        'x-frame-options',
-        'content-security-policy',
-        'cross-origin-resource-policy',
-        'cross-origin-embedder-policy',
-        'cross-origin-opener-policy'
-      ];
-      for (const key of Object.keys(responseHeaders)) {
-        if (headersToRemove.includes(key.toLowerCase())) {
-          delete responseHeaders[key];
+    if (!guestSessionHooksInstalled) {
+      guestSessionHooksInstalled = true;
+      guestSession.webRequest.onBeforeSendHeaders({ urls: ['*://*/*'] }, (details, callback) => {
+        const incomingHeaders = { ...details.requestHeaders };
+        if (getHeaderIgnoreCase(incomingHeaders, INTERNAL_FETCH_HEADER) !== undefined) {
+          // media-preview:// fetch: send exactly what the protocol handler built, minus the marker
+          deleteHeaderIgnoreCase(incomingHeaders, INTERNAL_FETCH_HEADER);
+          if (internalRequestIds.size >= 500) internalRequestIds.delete(internalRequestIds.values().next().value);
+          internalRequestIds.add(details.id);
+          callback({ requestHeaders: incomingHeaders });
+          return;
         }
-      }
+        const requestHeaders = applyGuestBrowserHeaders(details, incomingHeaders);
+        callback({ requestHeaders });
+      });
 
-      // Let cross-origin embed iframes send a full Referer (Chromium default strips it).
-      if (details.resourceType === 'mainFrame' || details.resourceType === 'subFrame') {
-        responseHeaders['Referrer-Policy'] = ['unsafe-url'];
-      }
+      guestSession.webRequest.onErrorOccurred({ urls: ['*://*/*'] }, (details) => {
+        internalRequestIds.delete(details.id);
+      });
 
-      // Determine requesting origin for CORS dynamically to avoid credentials/wildcard conflicts
-      const requestOrigin = resolveGuestRequestOrigin(details);
-
-      responseHeaders['Access-Control-Allow-Origin'] = [requestOrigin];
-      responseHeaders['Access-Control-Allow-Headers'] = ['Range, Content-Range, Content-Length, Accept, Origin, Referer, Content-Type, Authorization'];
-      responseHeaders['Access-Control-Allow-Methods'] = ['GET, HEAD, OPTIONS'];
-      if (requestOrigin !== '*') {
-        responseHeaders['Access-Control-Allow-Credentials'] = ['true'];
-      }
-      responseHeaders['Access-Control-Expose-Headers'] = ['Content-Length, Content-Range, Accept-Ranges'];
-
-      // Inspect content-type for sniffer
-      let contentType = '';
-      for (const key of Object.keys(responseHeaders)) {
-        if (key.toLowerCase() === 'content-type') {
-          contentType = responseHeaders[key][0];
-          break;
+      guestSession.webRequest.onHeadersReceived({ urls: ['*://*/*'] }, (details, callback) => {
+        if (internalRequestIds.has(details.id)) {
+          internalRequestIds.delete(details.id);
+          callback({ cancel: false });
+          return;
         }
-      }
+        const responseHeaders = { ...details.responseHeaders };
+        
+        // Remove blocking headers to allow embeds and standard playback
+        for (const key of Object.keys(responseHeaders)) {
+          if (HEADERS_TO_REMOVE.has(key.toLowerCase())) {
+            delete responseHeaders[key];
+          }
+        }
 
-      const url = details.url;
-      if (isMedia(url, contentType)) {
-        const cleanBaseUrl = url.split('?')[0];
-        if (!ctx.detectedMediaUrlCache.has(cleanBaseUrl)) {
-          ctx.detectedMediaUrlCache.set(cleanBaseUrl, true);
-          if (!win.isDestroyed()) {
-            // Send immediately to UI
-            const pageUrl = getGuestPageUrl();
-            win.webContents.send('media-detected', {
-              url: url,
-              title: guestBrowserView.webContents.getTitle() || 'Media Stream',
-              contentType: contentType,
-              pageUrl: pageUrl
-            });
+        // Let cross-origin embed iframes send a full Referer (Chromium default strips it).
+        if (details.resourceType === 'mainFrame' || details.resourceType === 'subFrame') {
+          responseHeaders['Referrer-Policy'] = ['unsafe-url'];
+        }
 
-            if (!ctx.inFlightMediaProbes.has(cleanBaseUrl)) {
-              ctx.inFlightMediaProbes.add(cleanBaseUrl);
-              const headers = buildStreamRequestHeaders(pageUrl);
+        // Determine requesting origin for CORS dynamically to avoid credentials/wildcard conflicts
+        const requestOrigin = resolveGuestRequestOrigin(details);
 
-              ctx.probeLocalVideo(url, headers).then(meta => {
-                ctx.inFlightMediaProbes.delete(cleanBaseUrl);
-                if (!win.isDestroyed()) {
-                  win.webContents.send('media-probed', {
-                    url: url,
-                    width: meta.width || 0,
-                    height: meta.height || 0,
-                    duration: meta.duration || 0,
-                    vcodec: meta.vcodec || 'Unknown',
-                    fps: meta.fps || 0
-                  });
-                }
-              }).catch(err => {
-                ctx.inFlightMediaProbes.delete(cleanBaseUrl);
-                console.log('Background stream probe failed:', err.message);
+        responseHeaders['Access-Control-Allow-Origin'] = [requestOrigin];
+        responseHeaders['Access-Control-Allow-Headers'] = ['Range, Content-Range, Content-Length, Accept, Origin, Referer, Content-Type, Authorization'];
+        responseHeaders['Access-Control-Allow-Methods'] = ['GET, HEAD, OPTIONS'];
+        if (requestOrigin !== '*') {
+          responseHeaders['Access-Control-Allow-Credentials'] = ['true'];
+        }
+        responseHeaders['Access-Control-Expose-Headers'] = ['Content-Length, Content-Range, Accept-Ranges'];
+
+        // Inspect content-type for sniffer
+        let contentType = '';
+        for (const key of Object.keys(responseHeaders)) {
+          if (key.toLowerCase() === 'content-type') {
+            contentType = responseHeaders[key][0];
+            break;
+          }
+        }
+
+        const url = details.url;
+        if (isMedia(url, contentType)) {
+          const cleanBaseUrl = url.split('?')[0];
+          if (!ctx.detectedMediaUrlCache.has(cleanBaseUrl)) {
+            ctx.detectedMediaUrlCache.set(cleanBaseUrl, true);
+            const activeWin = BrowserWindow.getAllWindows()[0] || win;
+            if (activeWin && !activeWin.isDestroyed() && guestBrowserView && !guestBrowserView.webContents.isDestroyed()) {
+              // Send immediately to UI
+              const pageUrl = getGuestPageUrl();
+              activeWin.webContents.send('media-detected', {
+                url: url,
+                title: guestBrowserView.webContents.getTitle() || 'Media Stream',
+                contentType: contentType,
+                pageUrl: pageUrl
               });
+
+              if (!ctx.inFlightMediaProbes.has(cleanBaseUrl)) {
+                ctx.inFlightMediaProbes.add(cleanBaseUrl);
+                const headers = buildStreamRequestHeaders(pageUrl);
+
+                enqueueMediaProbe(() => ctx.probeLocalVideo(url, headers).then(meta => {
+                  ctx.inFlightMediaProbes.delete(cleanBaseUrl);
+                  if (!activeWin.isDestroyed()) {
+                    activeWin.webContents.send('media-probed', {
+                      url: url,
+                      width: meta.width || 0,
+                      height: meta.height || 0,
+                      duration: meta.duration || 0,
+                      vcodec: meta.vcodec || 'Unknown',
+                      fps: meta.fps || 0
+                    });
+                  }
+                }).catch(err => {
+                  ctx.inFlightMediaProbes.delete(cleanBaseUrl);
+                  console.log('Background stream probe failed:', err.message);
+                }));
+              }
             }
           }
         }
-      }
-      callback({ cancel: false, responseHeaders: responseHeaders });
-    });
+        callback({ cancel: false, responseHeaders: responseHeaders });
+      });
+    }
 
     guestBrowserHooksVersion = GUEST_BROWSER_HOOKS_VERSION;
   }
@@ -799,6 +802,11 @@ function pickStreamOutput(url, isAudioOnly, acodec) {
 
 ipcMain.on('download-media-stream', async (event, { url, title, contentType, pageUrl }) => {
   const win = BrowserWindow.fromWebContents(event.sender);
+  if (!url || !/^https?:\/\//i.test(String(url))) {
+    if (win && !win.isDestroyed()) win.webContents.send('download-error', '[STREAM] Invalid stream URL.');
+    return;
+  }
+  const cancelToken = ctx.getDownloadCancelToken();
   const baseDir = ctx.settings.downloadDir || app.getPath('downloads');
 
   const isAudioOnly = contentType && contentType.toLowerCase().startsWith('audio/');
@@ -815,6 +823,12 @@ ipcMain.on('download-media-stream', async (event, { url, title, contentType, pag
   const ffmpegPath = ctx.getFfmpegPath();
 
   const headers = buildStreamRequestHeaders(pageUrl);
+  try {
+    const cookies = await getGuestSession().cookies.get({ url });
+    if (cookies && cookies.length) {
+      headers.push(`Cookie: ${cookies.map((c) => `${c.name}=${c.value}`).join('; ')}`);
+    }
+  } catch (e) {}
 
   let totalDuration = 0;
   let acodec = '';
@@ -825,8 +839,10 @@ ipcMain.on('download-media-stream', async (event, { url, title, contentType, pag
   } catch (err) {
     console.log('Stream probe failed (normal for live/some hosts):', err.message);
   }
+  if (cancelToken !== ctx.getDownloadCancelToken()) return;
 
   const { ext, codecArgs } = pickStreamOutput(url, isAudioOnly, acodec);
+  const needsAacAdtsToAsc = !isAudioOnly && ext === '.mp4' && String(url).toLowerCase().includes('.m3u8');
 
   let baseOut = path.join(targetDir, cleanTitle);
   let count = 0;
@@ -839,14 +855,18 @@ ipcMain.on('download-media-stream', async (event, { url, title, contentType, pag
   const args = [
     '-y',
     '-headers', headers.join('\r\n') + '\r\n',
+    '-reconnect', '1',
+    '-reconnect_streamed', '1',
+    '-reconnect_delay_max', '5',
     '-i', url,
     ...codecArgs,
+    ...(needsAacAdtsToAsc ? ['-bsf:a', 'aac_adtstoasc'] : []),
     outputPath
   ];
 
   let proc;
   try {
-    proc = spawn(ffmpegPath, args);
+    proc = spawn(ffmpegPath, args, { windowsHide: true });
     ctx.registerProcess(proc, { isYtDlp: false, group: 'download' });
   } catch (err) {
     if (win && !win.isDestroyed()) win.webContents.send('download-error', `[STREAM] FFmpeg failed to start: ${err.message}`);
@@ -854,25 +874,38 @@ ipcMain.on('download-media-stream', async (event, { url, title, contentType, pag
   }
 
   let stderr = '';
+  let settled = false;
+  let lastProgressAt = 0;
+  let lastProgressPct = -1;
 
   proc.stderr.on('data', (data) => {
     const text = data.toString();
     stderr += text;
+    if (stderr.length > 8192) stderr = stderr.slice(-8192);
 
+    const now = Date.now();
     if (totalDuration > 0) {
       const progress = ctx.parseFfmpegProgress(text, totalDuration);
       if (progress !== null) {
-        if (win && !win.isDestroyed()) win.webContents.send('download-progress', `[download]  ${Math.round(progress)}% of stream`);
+        const pct = Math.round(progress);
+        if (pct !== lastProgressPct && (now - lastProgressAt >= 100 || pct >= 100)) {
+          lastProgressAt = now;
+          lastProgressPct = pct;
+          if (win && !win.isDestroyed()) win.webContents.send('download-progress', `[download]  ${pct}% of stream`);
+        }
       }
-    } else {
+    } else if (now - lastProgressAt >= 200) {
       const match = text.match(/time=\s*(\d{2}):(\d{2}):(\d{2})/);
       if (match) {
+        lastProgressAt = now;
         if (win && !win.isDestroyed()) win.webContents.send('download-progress', `[download]  Copied ${match[1]}:${match[2]}:${match[3]} of media`);
       }
     }
   });
 
   proc.on('close', (code) => {
+    if (settled) return;
+    settled = true;
     if (!win || win.isDestroyed()) return;
     if (code === 0) {
       win.webContents.send('download-complete', {
@@ -892,6 +925,8 @@ ipcMain.on('download-media-stream', async (event, { url, title, contentType, pag
   });
 
   proc.on('error', (err) => {
+    if (settled) return;
+    settled = true;
     if (win && !win.isDestroyed()) {
       win.webContents.send('download-error', `[STREAM] FFmpeg failed to start: ${err.message}`);
     }
@@ -917,13 +952,41 @@ const PREVIEW_MAX_REDIRECTS = 8;
 const INTERNAL_FETCH_HEADER = 'X-YTGUI-Internal';
 const internalRequestIds = new Set();
 
+function isBlockedPrivateHost(urlStr) {
+  try {
+    const parsed = new URL(urlStr);
+    if (!/^https?:$/i.test(parsed.protocol)) return true;
+    const rawHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (!rawHost || rawHost === 'localhost' || rawHost.endsWith('.localhost')) return true;
+    if (rawHost === '::1' || rawHost === '0:0:0:0:0:0:0:1' || rawHost === '::') return true;
+    if (rawHost.startsWith('fc') || rawHost.startsWith('fd') || rawHost.startsWith('fe80:')) return true;
+    const host = rawHost.startsWith('::ffff:') ? rawHost.slice(7) : rawHost;
+    const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (ipv4) {
+      const a = Number(ipv4[1]);
+      const b = Number(ipv4[2]);
+      if (a === 10 || a === 127 || a === 0) return true;
+      if (a === 169 && b === 254) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 192 && b === 168) return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 // Requests the media through the guest session (its cookies), following redirects by hand so the final URL is
 // known: net.fetch / Session.fetch have no `session` option / no usable response.url, and hls.js needs the final
 // URL to resolve relative playlist entries.
-function requestRemotePreview(targetUrl, method, headers) {
+function requestRemotePreview(targetUrl, method, headers, signal) {
+  if (isBlockedPrivateHost(targetUrl)) {
+    return Promise.reject(new Error('Blocked private or invalid preview host'));
+  }
   return new Promise((resolve, reject) => {
     let finalUrl = targetUrl;
     let hops = 0;
+    let settled = false;
     const req = net.request({
       method,
       url: targetUrl,
@@ -931,11 +994,39 @@ function requestRemotePreview(targetUrl, method, headers) {
       useSessionCookies: true,
       redirect: 'manual'
     });
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { req.abort(); } catch (e) {}
+      reject(new Error('Preview request timed out'));
+    }, 20000);
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try { req.abort(); } catch (e) {}
+      reject(new Error('Preview request aborted'));
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     for (const [name, value] of Object.entries({ ...headers, [INTERNAL_FETCH_HEADER]: '1' })) {
       req.setHeader(name, value);
     }
     req.on('redirect', (statusCode, redirectMethod, redirectUrl) => {
-      if (++hops > PREVIEW_MAX_REDIRECTS || !/^https?:\/\//i.test(redirectUrl)) {
+      if (++hops > PREVIEW_MAX_REDIRECTS || !/^https?:\/\//i.test(redirectUrl) || isBlockedPrivateHost(redirectUrl)) {
+        if (!settled) {
+          settled = true;
+          cleanup();
+        }
         req.abort();
         reject(new Error('Too many redirects or unsupported redirect target'));
         return;
@@ -943,8 +1034,18 @@ function requestRemotePreview(targetUrl, method, headers) {
       finalUrl = redirectUrl;
       req.followRedirect();
     });
-    req.on('response', (res) => resolve({ res, finalUrl }));
-    req.on('error', reject);
+    req.on('response', (res) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({ res, finalUrl });
+    });
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    });
     req.end();
   });
 }
@@ -996,24 +1097,38 @@ function registerMediaProtocols() {
       if (targetUrl.startsWith('file:')) {
         let filePath;
         try {
-          filePath = path.normalize(fileURLToPath(targetUrl));
+          filePath = fs.realpathSync(fileURLToPath(targetUrl));
         } catch {
-          return new Response('Invalid file URL', { status: 400 });
+          return new Response('File not found or invalid file URL', { status: 404 });
         }
+        const resolveRoot = (p) => {
+          try { return fs.realpathSync(p); } catch { return path.normalize(p); }
+        };
+        const cmpPath = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
         const allowedRoots = [
-          path.normalize(app.getPath('userData')),
-          path.normalize(ctx.settings.downloadDir || app.getPath('downloads')),
-          path.normalize(app.getPath('temp'))
+          resolveRoot(app.getPath('userData')),
+          resolveRoot(ctx.settings.downloadDir || app.getPath('downloads')),
+          resolveRoot(app.getPath('temp'))
         ];
-        const allowed = allowedRoots.some((root) => filePath === root || filePath.startsWith(root + path.sep));
-        if (!allowed) {
+        const normFile = cmpPath(filePath);
+        const allowedByRoot = allowedRoots.some((root) => {
+          const normRoot = cmpPath(root);
+          return normFile === normRoot || normFile.startsWith(normRoot + path.sep);
+        });
+        const allowedByRegistry = Boolean(ctx.allowedPreviewFiles && [...ctx.allowedPreviewFiles].some((p) => {
+          try { return cmpPath(fs.realpathSync(p)) === normFile; } catch { return cmpPath(path.normalize(p)) === normFile; }
+        }));
+        if (!allowedByRoot && !allowedByRegistry) {
           return new Response('Forbidden local path', { status: 403 });
         }
-        return net.fetch(targetUrl, { method: request.method, headers: request.headers });
+        return net.fetch(pathToFileURL(filePath).href, { method: request.method, headers: request.headers });
       }
 
       if (!/^https?:\/\//i.test(targetUrl)) {
         return new Response('Unsupported url scheme', { status: 400, headers: buildPreviewCorsHeaders() });
+      }
+      if (isBlockedPrivateHost(targetUrl)) {
+        return new Response('Forbidden host', { status: 403, headers: buildPreviewCorsHeaders() });
       }
 
       // Remote media is fetched through the in-app browser session (cookies) with the page as Referer.
@@ -1023,77 +1138,10 @@ function registerMediaProtocols() {
       const range = request.headers.get('range');
       if (range) fetchHeaders['Range'] = range;
 
-      const { res, finalUrl } = await requestRemotePreview(targetUrl, method, fetchHeaders);
+      const { res, finalUrl } = await requestRemotePreview(targetUrl, method, fetchHeaders, request.signal);
       return buildPreviewResponse(res, method, finalUrl);
     } catch (err) {
       return new Response(err.message, { status: 500, headers: buildPreviewCorsHeaders() });
-    }
-  });
-
-  protocol.handle('browser-proxy', async (request) => {
-    try {
-      const parsed = new URL(request.url);
-      const targetUrl = parsed.searchParams.get('url');
-      const referer = parsed.searchParams.get('referer') || getGuestPageUrl() || '';
-      if (!targetUrl) {
-        return new Response('Missing url parameter', { status: 400 });
-      }
-      const fetchUrl = normalizeEmbedUrl(targetUrl);
-
-      const refererCandidates = [];
-      if (referer) {
-        refererCandidates.push(referer);
-        const originReferer = buildEmbedReferer(referer);
-        if (originReferer && originReferer !== referer) {
-          refererCandidates.push(originReferer);
-        }
-      }
-      if (refererCandidates.length === 0) {
-        refererCandidates.push('');
-      }
-
-      let lastResponse = null;
-      for (const ref of refererCandidates) {
-        const fetchHeaders = {
-          'User-Agent': BROWSER_USER_AGENT,
-          'Accept': '*/*',
-          'Accept-Language': getAcceptLanguage(),
-          'sec-ch-ua': BROWSER_CLIENT_HINT,
-          'sec-ch-ua-mobile': '?0',
-          'sec-ch-ua-platform': '"Windows"'
-        };
-        if (ref) fetchHeaders['Referer'] = ref;
-
-        const response = await getGuestSession().fetch(fetchUrl, { headers: fetchHeaders });
-        if (response.status === 404 && ref !== refererCandidates[refererCandidates.length - 1]) {
-          lastResponse = response;
-          continue;
-        }
-
-        const contentType = (response.headers.get('content-type') || '').toLowerCase();
-        if (contentType.includes('text/html')) {
-          const html = await response.text();
-          const body = injectEmbedBaseHref(html, fetchUrl);
-          return new Response(body, {
-            status: response.status,
-            statusText: response.statusText,
-            headers: {
-              'Content-Type': 'text/html; charset=utf-8',
-              'Referrer-Policy': 'unsafe-url'
-            }
-          });
-        }
-
-        if (response.status !== 404) {
-          return response;
-        }
-        lastResponse = response;
-      }
-
-      return lastResponse || new Response('Upstream not found', { status: 404 });
-    } catch (err) {
-      console.error('browser-proxy fetch failed:', err.message);
-      return new Response(err.message, { status: 502 });
     }
   });
 }

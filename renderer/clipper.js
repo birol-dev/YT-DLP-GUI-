@@ -7,6 +7,7 @@ let clipperDuration = 0;
 let clipperStartVal = 0;
 let clipperEndVal = 0;
 let isPreviewingClip = false;
+let clipperLoadToken = 0;
 // The video in the workspace. The URL box can be edited after loading, so it is not a safe source.
 let clipperLoadedUrl = '';
 
@@ -174,7 +175,8 @@ if (clipperLoadBtn) {
   clipperLoadBtn.addEventListener('click', async () => {
     const url = validateUrlInput(clipperUrlInput, 'YouTube video URL');
     if (!url) return;
-    
+
+    const token = ++clipperLoadToken;
     hideDownloadCompleteCard('clipper');
     clipperLoadBtn.disabled = true;
     clipperLoading.style.display = 'block';
@@ -192,6 +194,7 @@ if (clipperLoadBtn) {
     
     try {
       const res = await window.electronAPI.fetchVideoInfo(url);
+      if (token !== clipperLoadToken) return;
       clipperLoading.style.display = 'none';
       clipperLoadBtn.disabled = false;
       
@@ -225,12 +228,15 @@ if (clipperLoadBtn) {
         clipperWorkspace.style.display = 'flex';
         updateClipperSliderUI();
       } else {
-        alert('Failed to retrieve video details:\n' + res.error);
+        appendLog(`[CLIPPER] Failed to retrieve video details: ${res.error}`, 'log-error');
+        clipperPlayer.style.display = 'none';
+        clipperPlayerError.style.display = 'flex';
       }
     } catch (err) {
+      if (token !== clipperLoadToken) return;
       clipperLoading.style.display = 'none';
       clipperLoadBtn.disabled = false;
-      alert('An error occurred while loading the video:\n' + err.message);
+      appendLog(`[CLIPPER] Error loading video: ${err.message}`, 'log-error');
     }
   });
 }
@@ -421,7 +427,6 @@ if (btnClipperPreview) {
 // Start Clipper Download Helpers
 export function startClipperDownload(format) {
   if (state.isDownloading) {
-    alert('A download is already in progress. Please wait for the current download to finish!');
     appendLog('[⚠️ Warning] A download is already in progress. Concurrent downloads are disabled.', 'log-warn');
     return;
   }
@@ -434,7 +439,7 @@ export function startClipperDownload(format) {
   const startStr = secondsToHHMMSS(clipperStartVal);
   const endStr = secondsToHHMMSS(clipperEndVal);
   if (startStr === endStr) {
-    alert('The clip is empty. Move the end marker at least one second after the start.');
+    appendLog('[CLIPPER] The clip is empty. Move the end marker at least one second after the start.', 'log-warn');
     return;
   }
 

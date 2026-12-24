@@ -834,10 +834,11 @@ describe('compressor helpers: ffmpeg arguments', () => {
     const plain = joined({ trim: { start: 5, end: 20 }, speedFactor: 2 }, { inputPath: 'in.mp4' });
     assert.ok(plain.includes('-ss 5.000 -t 15.000 -i in.mp4'), plain);
 
-    // Burned subtitles need source timestamps, so the trim moves into the filter graph.
+    // Burned subtitles need source timestamps, so fast-seek with -copyts and trim early before subtitles.
     const burn = joined({ trim: { start: 5, end: 20 }, subtitles: { burn: { kind: 'file', filePath: 'C:/s.srt' } } }, { inputPath: 'in.mp4' });
-    assert.ok(!burn.includes('-ss '), burn);
-    assert.ok(burn.includes('trim=start=5.000:end=20.000,setpts=PTS-STARTPTS'), burn);
+    assert.ok(burn.includes('-ss 5.000 -copyts -i in.mp4'), burn);
+    assert.ok(burn.includes('trim=start=5.000:end=20.000'), burn);
+    assert.ok(burn.includes('setpts=PTS-STARTPTS'), burn);
     assert.ok(burn.includes('atrim=start=5.000:end=20.000,asetpts=PTS-STARTPTS'), burn);
   });
 

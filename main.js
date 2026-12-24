@@ -78,17 +78,6 @@ protocol.registerSchemesAsPrivileged([
       corsEnabled: true,
       stream: true
     }
-  },
-  {
-    scheme: 'browser-proxy',
-    privileges: {
-      standard: true,
-      secure: true,
-      supportFetchAPI: true,
-      corsEnabled: true,
-      stream: true,
-      bypassCSP: true
-    }
   }
 ]);
 

@@ -195,7 +195,9 @@ ipcMain.on('open-download-folder', (event, type) => {
       clip: 'yt-videos',
       'clip-audio': 'yt-audios',
       gif: 'gif-exports',
-      twitch: 'twitch-vods'
+      twitch: 'twitch-vods',
+      divider: 'yt-divided',
+      compress: 'yt-videos'
     };
     const subFolder = folderMap[type] || 'yt-videos';
     const targetDir = path.join(baseDir, subFolder);

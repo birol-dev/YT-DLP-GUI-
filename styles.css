@@ -330,6 +330,7 @@ option {
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
+  contain: layout style;
 }
 
 .recent-item {

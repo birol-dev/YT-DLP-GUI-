@@ -530,7 +530,7 @@ const REMUX_VIDEO_SUPPORT = {
   mkv: null
 };
 const REMUX_AUDIO_SUPPORT = {
-  mp4: ['aac', 'mp3', 'ac3', 'eac3', 'alac', 'mp2', 'opus', 'pcm_s16le'],
+  mp4: ['aac', 'mp3', 'ac3', 'eac3', 'alac', 'mp2', 'opus'],
   mov: ['aac', 'mp3', 'ac3', 'eac3', 'alac', 'mp2', 'pcm_s16le', 'pcm_s16be', 'pcm_s24le', 'pcm_s24be', 'pcm_s32le', 'pcm_f32le'],
   webm: ['opus', 'vorbis'],
   mkv: null
@@ -558,10 +558,22 @@ function applyRemuxContainerRules(options, probe, notes, warnings) {
       const what = tracks.length === misfits.length ? 'the audio is' : misfits.length === 1 ? 'that track is' : 'those tracks are';
       notes.push(`The original ${names} audio does not fit ${options.container.toUpperCase()}, so ${what} re-encoded.`);
       audio.codec = options.container === 'webm' ? 'opus' : 'aac';
-      if (misfits.some((t) => t.channels > 2)) audio.bitrateKbps = 384;
+      const maxForChannels = (t) => {
+        const ch = t && t.channels > 0 ? t.channels : 1;
+        const wanted = ch > 2 ? 384 : (audio.bitrateKbps || 192);
+        return audio.codec === 'opus' ? Math.min(wanted, ch * 256) : wanted;
+      };
+      if (misfits.some((t) => t.channels > 2)) {
+        audio.bitrateKbps = audio.codec === 'opus' ? Math.min(384, Math.max(...misfits.map((t) => (t.channels || 1) * 256))) : 384;
+      }
       // Tracks that already fit stay untouched next to the re-encoded ones.
-      if (misfits.length === tracks.length) audio.mode = 'encode';
-      else audio.encodeTracks = misfits.map((t) => t.index);
+      if (misfits.length === tracks.length) {
+        audio.mode = 'encode';
+        if (tracks.length === 1) audio.bitrateKbps = maxForChannels(tracks[0]);
+        else audio.encodeTracks = misfits.map((t) => ({ index: t.index, bitrateKbps: maxForChannels(t) }));
+      } else {
+        audio.encodeTracks = misfits.map((t) => ({ index: t.index, bitrateKbps: maxForChannels(t) }));
+      }
     }
   }
   const subtitles = probe && Array.isArray(probe.subtitleTracks) ? probe.subtitleTracks : [];
@@ -827,16 +839,22 @@ function qualityToRateControl(encoderName, quality) {
  * Speed -> encoder preset args (fast / balanced / slow).
  * @returns {string[]}
  */
-function speedToPresetArgs(encoderName, speed) {
+function speedToPresetArgs(encoderName, speed, isPass1 = false, outputSize = null) {
   const idx = SPEEDS.indexOf(SPEEDS.includes(speed) ? speed : 'balanced');
   const name = String(encoderName || 'libx264');
   if (name === 'libx264' || name === 'libx265') return ['-preset', ['veryfast', 'medium', 'slow'][idx]];
   if (name.includes('_nvenc')) return ['-preset', ['p2', 'p5', 'p7'][idx], '-tune', 'hq'];
   if (name.includes('_qsv')) return ['-preset', ['veryfast', 'medium', 'slow'][idx]];
   if (name.includes('_amf')) return ['-quality', ['speed', 'balanced', 'quality'][idx]];
-  if (name === 'libaom-av1') return ['-cpu-used', ['8', '6', '4'][idx], '-row-mt', '1'];
+  if (name === 'libaom-av1') return ['-cpu-used', isPass1 ? '8' : ['8', '6', '4'][idx], '-row-mt', '1'];
   if (name === 'libsvtav1') return ['-preset', ['10', '8', '6'][idx]];
-  if (name === 'libvpx-vp9') return ['-deadline', 'good', '-cpu-used', ['5', '3', '1'][idx], '-row-mt', '1'];
+  if (name === 'libvpx-vp9') {
+    const args = ['-deadline', 'good', '-cpu-used', isPass1 ? '4' : ['5', '3', '1'][idx], '-row-mt', '1'];
+    if (outputSize && Math.min(outputSize.width || 0, outputSize.height || 0) >= 720) {
+      args.push('-tile-columns', '2');
+    }
+    return args;
+  }
   return [];
 }
 
@@ -890,6 +908,9 @@ function scaleFilter(options, probe) {
   const cap = options.maxHeight;
   if (!cap) return null;
   const { width, height } = croppedSize(probe, options);
+  if (width && height && Math.min(width, height) <= cap && (width % 2 === 0) && (height % 2 === 0)) {
+    return null;
+  }
   if (width && height && width < height) return `scale='trunc(min(iw,${cap})/2)*2':-2:flags=bicubic`;
   return `scale=-2:'trunc(min(ih,${cap})/2)*2':flags=bicubic`;
 }
@@ -966,6 +987,9 @@ function buildVideoFilters(options, probe, encoder) {
   const opts = options || DEFAULT_OPTIONS;
   if (opts.mode === 'remux') return '';
   const chain = [];
+  const filterTrim = filterTrimRange(opts);
+  // Trim before expensive filters (deinterlace/scale/denoise/subtitles) while preserving source PTS until after subtitles.
+  if (filterTrim) chain.push(`trim=${filterTrim}`);
   if (opts.deinterlace) chain.push('bwdif');
   const crop = cropFilter(opts);
   if (crop) chain.push(crop);
@@ -981,8 +1005,7 @@ function buildVideoFilters(options, probe, encoder) {
   if (denoise) chain.push(denoise);
   const subs = subtitleFilter(opts, probe);
   if (subs) chain.push(subs);
-  const filterTrim = filterTrimRange(opts);
-  if (filterTrim) chain.push(`trim=${filterTrim},setpts=PTS-STARTPTS`);
+  if (filterTrim) chain.push('setpts=PTS-STARTPTS');
   const factor = normalizeSpeedFactor(opts.speedFactor);
   if (factor !== 1) chain.push(`setpts=${(1 / factor).toFixed(4)}*PTS`);
   // yuv420p keeps H.264/HEVC output playable everywhere; hardware encoders handle it themselves.
@@ -1110,11 +1133,13 @@ function audioMapIndex(options) {
   return Number.isFinite(idx) && idx >= 0 ? idx : 0;
 }
 
-function videoCodecArgs(options, encoder, pass, passlogfile, videoKbps) {
+function videoCodecArgs(options, encoder, pass, passlogfile, videoKbps, probe) {
   const args = ['-c:v', encoder];
+  const isPass1 = isTwoPassEncoder(encoder) && options.mode === 'size' && Number(pass) === 1;
+  const outputSize = probe ? computeOutputSize(probe, options) : null;
   if (options.mode === 'quality') {
     args.push(...qualityToRateControl(encoder, options.quality));
-    args.push(...speedToPresetArgs(encoder, options.speed));
+    args.push(...speedToPresetArgs(encoder, options.speed, false, outputSize));
   } else {
     const kbps = Math.max(80, Math.round(toNumber(videoKbps) || 0));
     args.push('-b:v', `${kbps}k`);
@@ -1126,9 +1151,11 @@ function videoCodecArgs(options, encoder, pass, passlogfile, videoKbps) {
       // GPU encoders and SVT-AV1: capped VBR in a single pass.
       args.push('-maxrate', `${Math.round(kbps * 1.5)}k`, '-bufsize', `${Math.round(kbps * 2)}k`);
     }
-    args.push(...speedToPresetArgs(encoder, options.speed));
+    args.push(...speedToPresetArgs(encoder, options.speed, isPass1, outputSize));
   }
-  if (options.codec === 'h264' || options.codec === 'hevc') args.push('-pix_fmt', 'yuv420p');
+  if (options.codec === 'h264' || options.codec === 'hevc') {
+    args.push('-pix_fmt', String(encoder || '').includes('_qsv') ? 'nv12' : 'yuv420p');
+  }
   if (options.codec === 'hevc' && (options.container === 'mp4' || options.container === 'mov')) {
     args.push('-tag:v', 'hvc1');
   }
@@ -1138,13 +1165,13 @@ function videoCodecArgs(options, encoder, pass, passlogfile, videoKbps) {
 /**
  * Builds the ffmpeg arguments for one run (pass 1, pass 2, single pass, remux or preview sample).
  * @param {{ inputPath, outputPath, options, probe, encoder, pass, passlogfile, videoKbps,
- *           audioKbps, nullOutput, sample }} job
+ *           audioKbps, nullOutput, sample, isPreview }} job
  * @returns {string[]}
  */
 function buildFfmpegArgs(job) {
   const {
     inputPath, outputPath, options, probe, encoder, pass = null, passlogfile = null,
-    videoKbps, audioKbps, nullOutput = false
+    videoKbps, audioKbps, nullOutput = false, isPreview = false
   } = job;
   const opts = options || DEFAULT_OPTIONS;
   const remux = opts.mode === 'remux';
@@ -1152,14 +1179,16 @@ function buildFfmpegArgs(job) {
   const isPass1 = !remux && isTwoPassEncoder(encoder) && opts.mode === 'size' && Number(pass) === 1;
   const trimStart = opts.trim.start;
   // Input-side -ss/-t bound the SOURCE range, so a speed change cannot stretch the cut. With
-  // burned subtitles the trim runs inside the filter graph instead (see filterTrimRange).
-  const inputTrim = !filterTrimRange(opts);
-  if (inputTrim) {
+  // burned subtitles we still fast-seek with -ss + -copyts so source timestamps stay intact!
+  const hasFilterTrim = !!filterTrimRange(opts);
+  if (!hasFilterTrim) {
     if (trimStart !== null) args.push('-ss', timeArg(trimStart));
     if (opts.trim.end !== null) {
       const from = trimStart !== null ? trimStart : 0;
       args.push('-t', timeArg(Math.max(0, opts.trim.end - from)));
     }
+  } else if (trimStart !== null && trimStart > 0) {
+    args.push('-ss', timeArg(trimStart), '-copyts');
   }
   args.push('-i', inputPath);
 
@@ -1185,7 +1214,7 @@ function buildFfmpegArgs(job) {
     } else {
       const filters = buildVideoFilters(opts, probe, encoder);
       if (filters) args.push('-vf', filters);
-      args.push(...videoCodecArgs(opts, encoder, pass, passlogfile, videoKbps));
+      args.push(...videoCodecArgs(opts, encoder, pass, passlogfile, videoKbps, probe));
     }
   }
 
@@ -1193,15 +1222,26 @@ function buildFfmpegArgs(job) {
   if (wantsAudio && !isPass1) {
     if (opts.audio.mode === 'copy') {
       args.push('-c:a', 'copy');
-      for (const index of opts.audio.encodeTracks || []) {
-        args.push(`-c:a:${index}`, audioCodecName(opts.audio.codec), `-b:a:${index}`, `${opts.audio.bitrateKbps}k`);
+      for (const entry of opts.audio.encodeTracks || []) {
+        const index = typeof entry === 'object' ? entry.index : entry;
+        const trackBitrate = (typeof entry === 'object' && entry.bitrateKbps) ? entry.bitrateKbps : opts.audio.bitrateKbps;
+        args.push(`-c:a:${index}`, audioCodecName(opts.audio.codec), `-b:a:${index}`, `${trackBitrate}k`);
         if (opts.audio.codec === 'opus') args.push(`-filter:a:${index}`, OPUS_LAYOUT_FILTER);
       }
     } else {
       args.push('-c:a', audioCodecName(opts.audio.codec));
-      args.push('-b:a', `${Math.round(toNumber(opts.audio.bitrateKbps) || 128)}k`);
+      if (Array.isArray(opts.audio.encodeTracks) && opts.audio.encodeTracks.length > 0) {
+        for (const entry of opts.audio.encodeTracks) {
+          const index = typeof entry === 'object' ? entry.index : entry;
+          const trackBitrate = (typeof entry === 'object' && entry.bitrateKbps) ? entry.bitrateKbps : (Math.round(toNumber(opts.audio.bitrateKbps) || 128));
+          args.push(`-b:a:${index}`, `${trackBitrate}k`);
+        }
+      } else {
+        args.push('-b:a', `${Math.round(toNumber(opts.audio.bitrateKbps) || 128)}k`);
+      }
       if (opts.audio.channels === 2) args.push('-ac', '2');
       else if (opts.audio.channels === 1) args.push('-ac', '1');
+      if (opts.audio.normalize) args.push('-ar', '48000');
       const audioFilters = [
         buildAudioFilters(opts),
         opts.audio.codec === 'opus' ? OPUS_LAYOUT_FILTER : ''
@@ -1218,14 +1258,14 @@ function buildFfmpegArgs(job) {
     });
   }
 
-  if (isPass1) args.push('-an');
+  if (isPass1) args.push('-an', '-sn', '-dn');
   if (opts.stripMetadata) args.push('-map_metadata', '-1', '-map_chapters', '-1');
 
   // ----- output -----
   if (nullOutput || isPass1) {
     args.push('-f', 'null', nullOutputPath(job.platform));
   } else {
-    if (opts.container === 'mp4' || opts.container === 'mov') args.push('-movflags', '+faststart');
+    if (!isPreview && (opts.container === 'mp4' || opts.container === 'mov')) args.push('-movflags', '+faststart');
     args.push('-f', CONTAINER_MUXER[opts.container] || 'mp4');
     args.push(outputPath);
   }
@@ -1314,7 +1354,7 @@ function parseProgressBlock(text) {
     if (key === 'out_time_us' || key === 'out_time_ms') {
       // Both keys carry microseconds in ffmpeg (out_time_ms is misnamed).
       const us = Number(value);
-      if (Number.isFinite(us)) block.outTime = us / 1000000;
+      if (Number.isFinite(us) && us >= 0) block.outTime = us / 1000000;
     } else if (key === 'out_time') {
       const m = value.match(/(\d+):(\d+):(\d+(?:\.\d+)?)/);
       if (m && block.outTime === null) {
@@ -1376,9 +1416,14 @@ function parseDuration(text) {
 
 function parseChannels(line) {
   const text = String(line || '');
-  if (/\bmono\b/i.test(text)) return 1;
+  if (/\b7\.1\b/i.test(text)) return 8;
+  if (/\b6\.1\b/i.test(text)) return 7;
   if (/\b5\.1\b/i.test(text)) return 6;
-  if (/\bstereo\b/i.test(text)) return 2;
+  if (/\b5\.0\b/i.test(text)) return 5;
+  if (/\b(?:quad|4\.0)\b/i.test(text)) return 4;
+  if (/\b(?:3\.0|2\.1)\b/i.test(text)) return 3;
+  if (/\b(?:stereo|downmix)\b/i.test(text)) return 2;
+  if (/\bmono\b/i.test(text)) return 1;
   const m = text.match(/(\d+)\s*channels?\b/i);
   return m ? Number(m[1]) : 0;
 }
@@ -1425,15 +1470,9 @@ function parseProbeOutput(stderr, filePath, size = 0) {
   const overallBitrate = text.match(/bitrate:\s*(\d+)\s*kb\/s/);
   if (overallBitrate) probe.bitrateKbps = Number(overallBitrate[1]);
 
-  const rotationMatch = text.match(/displaymatrix:\s*rotation of\s*(-?\d+(?:\.\d+)?)\s*degrees/);
-  if (rotationMatch) {
-    const deg = Math.round(Number(rotationMatch[1]));
-    probe.rotation = ((deg % 360) + 360) % 360;
-  }
-
   // Stream #0:0[0x1](und): Video: h264 ...   (type-relative indices per kind)
   const streamRe = /^\s*Stream #0:(\d+)(?:\[[^\]]*\])?(?:\(([^)]*)\))?:\s*(Video|Audio|Subtitle|Data|Attachment):/;
-  const resRe = /(\d{2,5})x(\d{2,5})/;
+  const resRe = /(?:,\s*|\s)(\d{2,5})x(\d{2,5})(?=[,\s\[]|$)/;
 
   const videoStreams = [];
   let videoCount = 0;
@@ -1458,7 +1497,7 @@ function parseProbeOutput(stderr, filePath, size = 0) {
       const codec = codecMatch ? codecMatch[1] : '';
       const isCover = /attached pic/i.test(line);
       const res = line.match(resRe);
-      const fps = line.match(/([0-9.]+)\s*fps\b/);
+      const fps = line.match(/([0-9.]+)\s*fps\b/) || line.match(/([0-9.]+)\s*tbr\b/);
       const kbps = line.match(/(\d+)\s*kb\/s\b/);
       if (!isCover) {
         videoStreams.push({
@@ -1514,8 +1553,8 @@ function parseProbeOutput(stderr, filePath, size = 0) {
     probe.videoKbps = mainVideo.kbps;
   }
 
-  // Some builds put resolution/fps on a continuation line of the video stream.
-  if (mainVideo && (!probe.width || !probe.height || !probe.fps)) {
+  // Some builds put resolution/fps/displaymatrix on continuation lines of the video stream.
+  if (mainVideo) {
     const blockStart = text.indexOf(mainVideo.line);
     if (blockStart !== -1) {
       const next = text.indexOf('Stream #0:', blockStart + 1);
@@ -1525,8 +1564,14 @@ function parseProbeOutput(stderr, filePath, size = 0) {
         if (res) { probe.width = Number(res[1]); probe.height = Number(res[2]); }
       }
       if (!probe.fps) {
-        const fps = block.match(/([0-9.]+)\s*fps\b/);
+        const fps = block.match(/([0-9.]+)\s*fps\b/) || block.match(/([0-9.]+)\s*tbr\b/);
         if (fps) probe.fps = parseFloat(fps[1]);
+      }
+      const rotMatch = block.match(/displaymatrix:\s*rotation of\s*(-?\d+(?:\.\d+)?)\s*degrees/)
+        || text.match(/displaymatrix:\s*rotation of\s*(-?\d+(?:\.\d+)?)\s*degrees/);
+      if (rotMatch) {
+        const deg = Math.round(Number(rotMatch[1]));
+        probe.rotation = ((deg % 360) + 360) % 360;
       }
     }
   }
@@ -1691,12 +1736,13 @@ function estimate({ probe, options, capabilities, customPresets } = {}) {
  */
 function summarizeOptions(options, encoder, probe) {
   const opts = options || DEFAULT_OPTIONS;
+  if (opts.mode === 'remux') {
+    const vcodec = probe && probe.vcodec ? String(probe.vcodec).toLowerCase() : '';
+    const vLabel = VIDEO_LABELS[vcodec] || (vcodec ? vcodec.toUpperCase() : 'Stream copy');
+    return `${vLabel} \u00b7 convert to ${String(opts.container).toUpperCase()}`;
+  }
   const parts = [CODEC_LABELS[opts.codec] || 'H.264'];
   if (isHardwareEncoder(encoder)) parts[0] += ' (GPU)';
-  if (opts.mode === 'remux') {
-    parts.push(`convert to ${String(opts.container).toUpperCase()}`);
-    return parts.join(' \u00b7 ');
-  }
   // The real result, not the cap: a 480p clip stays 480p under a 720p cap.
   const size = computeOutputSize(probe, opts);
   const lines = Math.min(size.width, size.height);

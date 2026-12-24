@@ -34,6 +34,8 @@ let presetCache = { builtIn: [], custom: [] };
 let automation = null;
 let automationLoaded = false;
 
+let automationSummaryEl = null;
+
 let popoverEl = null;
 let popoverAnchor = null;
 let popoverCloseHandler = null;
@@ -267,7 +269,7 @@ function ensurePresetOption(select, presetId) {
   select.appendChild(option);
 }
 
-let automationSummaryEl = null;
+  // Reset the split button when the download list clears or changes type.
 
 function presetLabel(id) {
   const preset = presetById(id);
@@ -367,13 +369,21 @@ function updateCardButton(card) {
   if (!split) return;
   const filePath = card.dataset.filePath || '';
   const downloadType = String(card.dataset.downloadType || '').toLowerCase();
-  const audioOnly = isAudioFile(filePath) || downloadType.includes('audio');
-  const usable = filePath !== '' && !audioOnly;
+  const isSubtitle = downloadType.includes('subtitle');
+  const ext = extensionOf(filePath);
+  const nonVideo = isAudioFile(filePath) || downloadType.includes('audio') || isSubtitle || (ext && !isVideoFile(filePath));
+  const usable = filePath !== '' && !nonVideo;
   split.classList.toggle('is-disabled', !usable);
   split.querySelectorAll('button').forEach((btn) => {
     btn.disabled = !usable;
   });
-  split.title = !filePath ? 'No file to compress' : usable ? '' : 'Audio files cannot be compressed';
+  split.title = !filePath
+    ? 'No file to compress'
+    : usable
+      ? ''
+      : isSubtitle
+        ? 'Subtitle files cannot be compressed'
+        : 'Only video files can be compressed';
 }
 
 /* --------------------------------- popover -------------------------------- */
@@ -535,15 +545,29 @@ function detachPopoverListeners() {
 /* --------------------------- quick queue feedback -------------------------- */
 
 function showQueuedConfirmation(card, preset) {
-  showCardNotice(card, preset, false);
-  const box = card.querySelector('.download-complete-actions')?.querySelector('.cmpk-confirm');
-  if (!box) return;
+  const actions = card.querySelector('.download-complete-actions');
+  if (!actions) return;
+  let box = actions.querySelector('.cmpk-confirm');
+  if (!box) {
+    box = document.createElement('div');
+    box.className = 'cmpk-confirm';
+    box.setAttribute('role', 'status');
+    actions.insertAdjacentElement('afterend', box);
+  }
+  box.className = 'cmpk-confirm';
   box.innerHTML = `
     <span class="cmpk-confirm-icon">${ICONS.check}</span>
     <span class="cmpk-confirm-text">Queued: ${escapeHtml(preset.label || preset.id)} —</span>
     <button type="button" class="cmpk-confirm-view" data-role="view">View</button>
   `;
   box.querySelector('[data-role="view"]').addEventListener('click', () => compressBus.showCompressTab());
+  const prevTimer = confirmTimers.get(box);
+  if (prevTimer) clearTimeout(prevTimer);
+  const timer = setTimeout(() => {
+    confirmTimers.delete(box);
+    if (box.isConnected) box.remove();
+  }, 5500);
+  confirmTimers.set(box, timer);
 }
 
 function showQueueError(card, preset) {
@@ -661,13 +685,21 @@ if (typeof window.electronAPI.onCompressPresetsUpdate === 'function') {
 wireCompressButtons();
 buildAutomationPanel();
 
-loadPresets().then(() => {
-  // Quick-preset labels may arrive after the buttons were built; popover is rebuilt on open.
-  refreshPresetSelects();
-  refreshAutomationUI();
-});
+const deferWarmLoad = () => {
+  loadPresets().then(() => {
+    // Quick-preset labels may arrive after the buttons were built; popover is rebuilt on open.
+    refreshPresetSelects();
+    refreshAutomationUI();
+  });
 
-loadAutomation().then(() => {
-  refreshPresetSelects();
-  refreshAutomationUI();
-});
+  loadAutomation().then(() => {
+    refreshPresetSelects();
+    refreshAutomationUI();
+  });
+};
+
+if (typeof window.requestIdleCallback === 'function') {
+  window.requestIdleCallback(deferWarmLoad, { timeout: 1500 });
+} else {
+  setTimeout(deferWarmLoad, 800);
+}

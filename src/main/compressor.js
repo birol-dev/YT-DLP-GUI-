@@ -13,7 +13,8 @@ const helpers = require('./compressor-helpers');
 
 const WORK_DIR = path.join(os.tmpdir(), 'yt-dlp-gui-compress');
 const PREVIEW_DIR = path.join(WORK_DIR, 'previews');
-const WATCH_VIDEO_EXTS = new Set(['.mp4', '.mkv', '.webm', '.mov', '.avi', '.m4v', '.flv', '.ts']);
+const WATCH_VIDEO_EXTS = new Set(['.mp4', '.mkv', '.webm', '.mov', '.avi', '.m4v', '.flv', '.ts', '.wmv', '.mpg', '.mpeg', '.m2ts', '.mts', '.3gp', '.ogv', '.vob']);
+const CAPABILITIES_CACHE_VERSION = 2;
 
 // ---------------------------------------------------------------------------------------------
 // Window messaging
@@ -96,6 +97,82 @@ function runShortCommand(args, { timeoutMs = 15000, group = 'probe' } = {}) {
 let capabilitiesCache = null;
 let capabilitiesInFlight = null;
 
+function getCapabilitiesCachePath() {
+  try {
+    if (app && typeof app.getPath === 'function') {
+      return path.join(app.getPath('userData'), 'compress-capabilities.json');
+    }
+  } catch {}
+  return '';
+}
+
+function getFfmpegBinarySignature() {
+  const bin = ffmpegPath();
+  if (!bin || bin === 'ffmpeg') return { ffmpegPath: 'ffmpeg', mtimeMs: 0, size: 0 };
+  try {
+    const st = fs.statSync(bin);
+    return { ffmpegPath: bin, mtimeMs: st.mtimeMs, size: st.size };
+  } catch {
+    return { ffmpegPath: bin, mtimeMs: 0, size: 0 };
+  }
+}
+
+async function readDiskCapabilitiesCache() {
+  const cachePath = getCapabilitiesCachePath();
+  if (!cachePath) return null;
+  try {
+    const raw = await fs.promises.readFile(cachePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    const sig = getFfmpegBinarySignature();
+    if (!parsed || parsed.version !== CAPABILITIES_CACHE_VERSION) return null;
+    if (parsed.platform !== process.platform || parsed.arch !== process.arch) return null;
+    if (parsed.ffmpegPath !== sig.ffmpegPath) return null;
+    if (sig.mtimeMs && (parsed.mtimeMs !== sig.mtimeMs || parsed.size !== sig.size)) return null;
+    if (!parsed.data || !parsed.data.codecs) return null;
+    return parsed.data;
+  } catch {
+    return null;
+  }
+}
+
+async function writeDiskCapabilitiesCache(caps) {
+  const cachePath = getCapabilitiesCachePath();
+  if (!cachePath || !caps) return;
+  try {
+    const sig = getFfmpegBinarySignature();
+    const payload = {
+      version: CAPABILITIES_CACHE_VERSION,
+      platform: process.platform,
+      arch: process.arch,
+      ffmpegPath: sig.ffmpegPath,
+      mtimeMs: sig.mtimeMs,
+      size: sig.size,
+      data: caps
+    };
+    await fs.promises.mkdir(path.dirname(cachePath), { recursive: true });
+    await fs.promises.writeFile(cachePath, JSON.stringify(payload), 'utf8');
+  } catch {}
+}
+
+function invalidateCapabilitiesCache() {
+  capabilitiesCache = null;
+  capabilitiesInFlight = null;
+  const cachePath = getCapabilitiesCachePath();
+  if (cachePath) {
+    fs.promises.unlink(cachePath).catch(() => {});
+  }
+}
+
+function getCachedFastH264Encoder() {
+  const h264List = capabilitiesCache && capabilitiesCache.codecs && capabilitiesCache.codecs.h264;
+  if (!Array.isArray(h264List)) return null;
+  const order = ['h264_nvenc', 'h264_qsv', 'h264_amf', 'h264_videotoolbox'];
+  for (const name of order) {
+    if (h264List.some((e) => e && e.name === name)) return name;
+  }
+  return null;
+}
+
 function summarizeVersion(stdout, stderr) {
   const text = `${stdout}\n${stderr}`;
   const m = text.match(/ffmpeg version\s+([^\s]+)/);
@@ -106,11 +183,12 @@ function summarizeVersion(stdout, stderr) {
 function verifyEncoder(name) {
   return new Promise((resolve) => {
     let proc;
+    const pixFmt = String(name || '').includes('_qsv') ? 'nv12' : 'yuv420p';
     try {
       proc = spawnFfmpeg([
         '-hide_banner', '-loglevel', 'error',
-        '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=30',
-        '-t', '0.3', '-pix_fmt', 'yuv420p', '-c:v', name, '-f', 'null', helpers.nullOutputPath()
+        '-f', 'lavfi', '-i', 'color=c=black:s=256x256:r=30',
+        '-frames:v', '1', '-pix_fmt', pixFmt, '-c:v', name, '-f', 'null', helpers.nullOutputPath()
       ], { group: 'probe' });
     } catch (e) {
       resolve(false);
@@ -127,34 +205,48 @@ function verifyEncoder(name) {
       if (typeof ctx.killProcessTree === 'function') ctx.killProcessTree(proc).catch(() => {});
       else try { proc.kill('SIGKILL'); } catch (e) {}
       finish(false);
-    }, 6000);
+    }, 3500);
     proc.on('error', () => finish(false));
     proc.on('close', (code) => finish(code === 0));
   });
 }
 
 async function detectCapabilities() {
-  const [versionRes, encodersRes, filtersRes] = await Promise.all([
-    runShortCommand(['-hide_banner', '-version'], { timeoutMs: 15000 }),
-    runShortCommand(['-hide_banner', '-encoders'], { timeoutMs: 15000 }),
+  // Omit -hide_banner on -encoders so we get both ffmpeg version and encoders in 1 spawn instead of 2.
+  const [encodersRes, filtersRes] = await Promise.all([
+    runShortCommand(['-encoders'], { timeoutMs: 15000 }),
     runShortCommand(['-hide_banner', '-filters'], { timeoutMs: 15000 })
   ]);
 
   const encoderNames = new Set(helpers.parseEncodersList(encodersRes.stdout));
   const filterNames = new Set(helpers.parseFiltersList(filtersRes.stdout));
 
-  // Verify every listed hardware candidate in parallel (each with its own 6 s budget).
-  const hardwareCandidates = [];
-  for (const codec of helpers.CODECS) {
-    for (const name of helpers.ENCODER_CANDIDATES[codec]) {
-      if (helpers.isHardwareEncoder(name) && encoderNames.has(name)) hardwareCandidates.push(name);
-    }
-  }
+  // Vendor-gated verification: probe h264_<vendor> sentinels first; only probe hevc/av1/vp9 for working vendors.
   const verified = new Map();
-  await Promise.all(hardwareCandidates.map(async (name) => {
+  const h264Hw = helpers.ENCODER_CANDIDATES.h264.filter((n) => helpers.isHardwareEncoder(n) && encoderNames.has(n));
+  await Promise.all(h264Hw.map(async (name) => {
     verified.set(name, await verifyEncoder(name));
   }));
 
+  const activeVendors = new Set();
+  for (const name of h264Hw) {
+    if (verified.get(name)) activeVendors.add(helpers.gpuFamily(name));
+  }
+
+  const remainingHw = [];
+  for (const codec of helpers.CODECS) {
+    if (codec === 'h264') continue;
+    for (const name of helpers.ENCODER_CANDIDATES[codec]) {
+      if (helpers.isHardwareEncoder(name) && encoderNames.has(name) && activeVendors.has(helpers.gpuFamily(name))) {
+        remainingHw.push(name);
+      }
+    }
+  }
+  await Promise.all(remainingHw.map(async (name) => {
+    verified.set(name, await verifyEncoder(name));
+  }));
+
+  const hardwareCandidates = [...h264Hw, ...remainingHw];
   const codecs = { h264: [], hevc: [], av1: [], vp9: [] };
   for (const codec of helpers.CODECS) {
     const software = [];
@@ -184,7 +276,7 @@ async function detectCapabilities() {
 
   return {
     ffmpegPath: ffmpegPath(),
-    ffmpegVersion: summarizeVersion(versionRes.stdout, versionRes.stderr),
+    ffmpegVersion: summarizeVersion(encodersRes.stdout, encodersRes.stderr),
     codecs,
     autoEncoder,
     gpu,
@@ -199,21 +291,26 @@ async function detectCapabilities() {
 
 function getCapabilities({ refresh = false } = {}) {
   if (refresh) {
-    capabilitiesCache = null;
-    capabilitiesInFlight = null;
+    invalidateCapabilitiesCache();
   }
   if (capabilitiesCache) return Promise.resolve(capabilitiesCache);
   if (!capabilitiesInFlight) {
-    capabilitiesInFlight = detectCapabilities()
-      .then((caps) => {
-        const found = caps && caps.codecs && Object.values(caps.codecs).some((list) => Array.isArray(list) && list.length > 0);
-        capabilitiesCache = found ? caps : null;
+    capabilitiesInFlight = (async () => {
+      if (!refresh) {
+        const diskCaps = await readDiskCapabilitiesCache();
+        if (diskCaps) {
+          capabilitiesCache = diskCaps;
+          return diskCaps;
+        }
+      }
+      const caps = await detectCapabilities();
+      const found = caps && caps.codecs && Object.values(caps.codecs).some((list) => Array.isArray(list) && list.length > 0);
+      capabilitiesCache = found ? caps : null;
+      if (found) writeDiskCapabilitiesCache(caps);
+      return caps;
+    })()
+      .finally(() => {
         capabilitiesInFlight = null;
-        return caps;
-      })
-      .catch((err) => {
-        capabilitiesInFlight = null;
-        throw err;
       });
   }
   return capabilitiesInFlight;
@@ -227,24 +324,25 @@ const probeCache = new Map(); // key -> ProbeInfo
 const probeInFlight = new Map(); // key -> Promise
 const PROBE_CACHE_LIMIT = 200;
 
-function statSignature(filePath) {
+async function statSignatureAsync(filePath) {
   try {
-    const st = fs.statSync(filePath);
+    const st = await fs.promises.stat(filePath);
+    if (!st.isFile()) return null;
     return { key: `${filePath}:${st.mtimeMs}:${st.size}`, size: st.size };
   } catch (e) {
-    return { key: filePath, size: 0 };
+    return null;
   }
 }
 
-function probeFile(filePath) {
-  if (!filePath || typeof filePath !== 'string') return Promise.reject(new Error('Invalid input path.'));
-  if (!fs.existsSync(filePath)) return Promise.reject(new Error('That file does not exist.'));
-  const sig = statSignature(filePath);
+async function probeFile(filePath) {
+  if (!filePath || typeof filePath !== 'string') throw new Error('Invalid input path.');
+  const sig = await statSignatureAsync(filePath);
+  if (!sig) throw new Error('That file does not exist.');
   const cached = probeCache.get(sig.key);
-  if (cached) return Promise.resolve({ ...cached });
+  if (cached) return { ...cached };
   if (probeInFlight.has(sig.key)) return probeInFlight.get(sig.key);
 
-  const promise = runShortCommand(['-hide_banner', '-i', filePath], { timeoutMs: 10000, group: 'probe' })
+  const promise = runShortCommand(['-hide_banner', '-probesize', '1000000', '-analyzeduration', '1000000', '-i', filePath], { timeoutMs: 10000, group: 'probe' })
     .then((res) => {
       if (res.code !== 0 && !res.stderr) {
         throw new Error('FFmpeg could not read this file.');
@@ -288,9 +386,14 @@ async function detectCrop(filePath) {
   const duration = probe.duration || 0;
   const samples = [];
   if (duration > 2) {
+    const seenTs = new Set();
     for (let i = 0; i < 5; i++) {
-      const t = Math.max(0, Math.min(duration - 1, duration * (0.1 + 0.2 * i)));
-      samples.push(t);
+      const t = Math.max(0, Math.min(duration - 0.5, duration * (0.1 + 0.2 * i)));
+      const key = t.toFixed(2);
+      if (!seenTs.has(key)) {
+        seenTs.add(key);
+        samples.push(t);
+      }
     }
   } else {
     samples.push(0);
@@ -299,11 +402,12 @@ async function detectCrop(filePath) {
   const results = await Promise.all(samples.map(async (start) => {
     const args = [
       '-hide_banner', '-loglevel', 'info',
-      '-ss', Number(start).toFixed(3), '-i', filePath, '-t', '1',
+      '-ss', Number(start).toFixed(3), '-i', filePath,
+      '-frames:v', '4', '-an', '-sn', '-dn',
       '-map', `0:v:${probe.videoIndex || 0}`,
-      '-vf', 'cropdetect=limit=24:round=2', '-f', 'null', helpers.nullOutputPath()
+      '-vf', 'cropdetect=limit=24:round=2:reset=0', '-f', 'null', helpers.nullOutputPath()
     ];
-    const res = await runShortCommand(args, { timeoutMs: 20000, group: 'probe' });
+    const res = await runShortCommand(args, { timeoutMs: 15000, group: 'probe' });
     const values = parseCropValues(res.stderr);
     return values.length > 0 ? values[values.length - 1] : null;
   }));
@@ -313,28 +417,29 @@ async function detectCrop(filePath) {
     return { top: 0, bottom: 0, left: 0, right: 0, width: probe.width || 0, height: probe.height || 0 };
   }
 
-  // Most common crop wins; ties break toward the biggest area.
-  const counts = new Map();
+  // Outermost union bounding box across all samples so dark scenes never crop real picture.
+  let minLeft = Infinity;
+  let minTop = Infinity;
+  let minRight = Infinity;
+  let minBottom = Infinity;
   for (const c of valid) {
-    const key = `${c.width}:${c.height}:${c.x}:${c.y}`;
-    const entry = counts.get(key) || { crop: c, count: 0 };
-    entry.count += 1;
-    counts.set(key, entry);
-  }
-  let best = null;
-  for (const entry of counts.values()) {
-    if (!best) { best = entry; continue; }
-    const area = entry.crop.width * entry.crop.height;
-    const bestArea = best.crop.width * best.crop.height;
-    if (entry.count > best.count || (entry.count === best.count && area > bestArea)) best = entry;
+    const topM = Math.max(0, c.y);
+    const leftM = Math.max(0, c.x);
+    const bottomM = Math.max(0, (probe.height - c.height) - topM);
+    const rightM = Math.max(0, (probe.width - c.width) - leftM);
+    if (topM < minTop) minTop = topM;
+    if (leftM < minLeft) minLeft = leftM;
+    if (bottomM < minBottom) minBottom = bottomM;
+    if (rightM < minRight) minRight = rightM;
   }
 
-  const c = best.crop;
-  const top = Math.max(0, c.y);
-  const left = Math.max(0, c.x);
-  const bottom = Math.max(0, (probe.height - c.height) - top);
-  const right = Math.max(0, (probe.width - c.width) - left);
-  return { top, bottom, left, right, width: c.width, height: c.height };
+  const top = Math.floor(minTop / 2) * 2;
+  const left = Math.floor(minLeft / 2) * 2;
+  const bottom = Math.floor(minBottom / 2) * 2;
+  const right = Math.floor(minRight / 2) * 2;
+  const width = Math.max(2, probe.width - left - right);
+  const height = Math.max(2, probe.height - top - bottom);
+  return { top, bottom, left, right, width, height };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -709,17 +814,19 @@ async function encodeJob(job) {
   }
   if (state.cancelRequested) throw cancelledError();
 
-  // Size mode: staying under the target is the point, so an overshoot is retried up to twice with a
-  // corrected bitrate. Two-pass encodes rerun only pass 2, since the pass-1 stats stay valid.
-  while (state.options.mode === 'size' && state.targetBytes > 0 && (job.attempt || 1) <= 2) {
+  // Size mode: staying under the target is the point, so an overshoot is retried once with a
+  // corrected bitrate (subtracting fixed audio bytes). Two-pass encodes rerun only pass 2.
+  while (state.options.mode === 'size' && state.targetBytes > 0 && (job.attempt || 1) < 2) {
     const size = fileSizeOrZero(partial);
     if (size <= state.targetBytes) break;
     if (state.videoKbps <= 80) break;
     {
-      const ratio = state.targetBytes / size;
-      state.videoKbps = Math.max(80, Math.floor(state.videoKbps * ratio * 0.95));
+      const audioBytes = ((state.audioKbps || 0) * 1000 / 8) * (state.duration || 0);
+      const actualVideoBytes = Math.max(1, size - audioBytes);
+      const targetVideoBytes = Math.max(1, state.targetBytes * 0.96 - audioBytes);
+      state.videoKbps = Math.max(80, Math.floor(state.videoKbps * (targetVideoBytes / actualVideoBytes) * 0.95));
       job.attempt = (job.attempt || 1) + 1;
-      job.percent = passes === 2 ? 50 : 0;
+      job.percent = passes === 2 ? 35 : 0;
       emitQueue(true);
       log(`[compress] ${job.filename}: over target (${size} > ${state.targetBytes}); retrying at ${state.videoKbps} kbps.`);
       try { fs.unlinkSync(partial); } catch (e) {}
@@ -811,7 +918,6 @@ async function runJob(job) {
   } finally {
     runningJobId = null;
     state.currentProc = null;
-    pumpQueue();
   }
 }
 
@@ -825,6 +931,11 @@ function pumpQueue() {
   pumping = true;
   const state = jobState.get(next.id);
   if (state) state.cancelRequested = false;
+
+  // Pre-probe the job after next while this job encodes so inter-job startup has zero probe stall.
+  const afterNext = jobs.find((job) => job.status === 'queued' && job.id !== next.id);
+  if (afterNext) probeFile(afterNext.inputPath).catch(() => {});
+
   runJob(next).finally(() => {
     pumping = false;
     pumpQueue();
@@ -1024,25 +1135,30 @@ function trimPreviewFiles() {
 
 // Leftovers from earlier app sessions are not tracked in previewState.files, so sweep the folder
 // itself and keep only the newest few samples.
-function sweepPreviewDir() {
+async function sweepPreviewDir() {
   let entries = [];
   try {
-    entries = fs.readdirSync(PREVIEW_DIR);
+    entries = await fs.promises.readdir(PREVIEW_DIR);
   } catch (e) {
     return;
   }
-  const stats = [];
-  for (const entry of entries) {
+  const stats = (await Promise.all(entries.map(async (entry) => {
     const full = path.join(PREVIEW_DIR, entry);
     try {
-      stats.push({ full, mtime: fs.statSync(full).mtimeMs });
-    } catch (e) { /* vanished */ }
-  }
+      const st = await fs.promises.stat(full);
+      return { full, mtime: st.mtimeMs };
+    } catch {
+      return null;
+    }
+  }))).filter(Boolean);
   stats.sort((a, b) => b.mtime - a.mtime);
   for (const entry of stats.slice(PREVIEW_KEEP)) {
     if (!previewState.files.includes(entry.full)) tryUnlink(entry.full);
   }
 }
+
+const previewResultCache = new Map(); // cacheKey -> preview response
+const PREVIEW_RESULT_CACHE_LIMIT = 8;
 
 function cancelPreview() {
   const current = previewState.current;
@@ -1077,7 +1193,7 @@ async function runPreview(payload) {
       throw err;
     }
   };
-  sweepPreviewDir();
+  sweepPreviewDir().catch(() => {});
 
   let probe;
   let capabilities;
@@ -1089,8 +1205,16 @@ async function runPreview(payload) {
     if (previewState.current === token) previewState.current = null;
     throw err;
   }
+  if (!probe.hasVideo) {
+    if (previewState.current === token) previewState.current = null;
+    throw new Error('This file has no video stream to preview.');
+  }
   const customPresets = Array.isArray(ctx.settings.compressCustomPresets) ? ctx.settings.compressCustomPresets : [];
   const resolved = helpers.resolveOptions(options || {}, { probe, capabilities, customPresets });
+  if (resolved.options.mode !== 'remux' && !resolved.encoder) {
+    if (previewState.current === token) previewState.current = null;
+    throw new Error(`No encoder is available for ${resolved.options.codec.toUpperCase()}.`);
+  }
 
   const totalDuration = probe.duration || Number(durationSeconds) || 10;
   const requestedDuration = Number(durationSeconds);
@@ -1110,6 +1234,13 @@ async function runPreview(payload) {
   });
   const previewOptions = plan.options;
 
+  const previewKey = `${inputPath}:${probe.size}:${start.toFixed(2)}:${sampleDuration.toFixed(2)}:${JSON.stringify(previewOptions)}`;
+  const cachedPreview = previewResultCache.get(previewKey);
+  if (cachedPreview && cachedPreview.previewPath && fs.existsSync(cachedPreview.previewPath)) {
+    if (previewState.current === token) previewState.current = null;
+    return cachedPreview;
+  }
+
   const previewPath = buildPreviewOutputPath(inputPath, previewOptions.container);
   previewState.files.push(previewPath);
   trimPreviewFiles();
@@ -1122,7 +1253,8 @@ async function runPreview(payload) {
     pass: null,
     passlogfile: null,
     videoKbps: plan.videoKbps,
-    audioKbps: plan.audioKbps
+    audioKbps: plan.audioKbps,
+    isPreview: true
   });
 
   try {
@@ -1184,7 +1316,7 @@ async function runPreview(payload) {
     projectedBytes = Math.round(sampleBytes * (fullDuration / sampleEffective));
   }
 
-  return {
+  const previewResult = {
     previewPath,
     sourceStart: start,
     duration: sampleEffective,
@@ -1193,6 +1325,12 @@ async function runPreview(payload) {
     encoder: resolved.encoder,
     warnings: resolved.warnings.concat(resolved.notes)
   };
+  previewResultCache.set(previewKey, previewResult);
+  if (previewResultCache.size > PREVIEW_RESULT_CACHE_LIMIT) {
+    const oldestKey = previewResultCache.keys().next().value;
+    if (oldestKey !== undefined) previewResultCache.delete(oldestKey);
+  }
+  return previewResult;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1290,13 +1428,30 @@ function signatureFor(filePath) {
   }
 }
 
-// Queue a file that sat at the same size for 3 s, skipping duplicates of the same mtime/size.
-function queueWatchFile(filePath) {
+function watchKeyFor(filePath) {
+  const resolved = path.resolve(filePath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+// Queue a file that sat at the same size & mtime for 3 s, skipping duplicates.
+async function queueWatchFile(filePath) {
   const signature = signatureFor(filePath);
-  if (!signature || watchSeen.get(filePath) === signature) return;
-  const alreadyQueued = jobs.some((job) => job.inputPath === filePath && (job.status === 'queued' || job.status === 'running'));
+  const key = watchKeyFor(filePath);
+  if (!signature || watchSeen.get(key) === signature) return;
+  const alreadyQueued = jobs.some((job) => watchKeyFor(job.inputPath) === key && (job.status === 'queued' || job.status === 'running'));
   if (alreadyQueued) return;
-  watchSeen.set(filePath, signature);
+  if (process.platform === 'win32') {
+    try {
+      const fh = await fs.promises.open(filePath, 'r+');
+      await fh.close();
+    } catch (err) {
+      if (err && (err.code === 'EBUSY' || err.code === 'EACCES' || err.code === 'EPERM')) {
+        scheduleWatchJob(filePath, Number(signature.split(':')[1]) || 0, Number(signature.split(':')[0]) || 0);
+        return;
+      }
+    }
+  }
+  watchSeen.set(key, signature);
   if (watchSeen.size > 500) {
     // Bounded memory for long-running sessions: forget the oldest entries first.
     watchSeen.delete(watchSeen.keys().next().value);
@@ -1306,20 +1461,25 @@ function queueWatchFile(filePath) {
 }
 
 // A file still being copied keeps growing, so each growth restarts the 3 s stability window.
-function scheduleWatchJob(filePath, size) {
-  const existing = watchPending.get(filePath);
-  if (existing && existing.timer) clearTimeout(existing.timer);
-  const entry = { size, timer: null };
-  watchPending.set(filePath, entry);
-  entry.timer = setTimeout(() => {
-    if (watchPending.get(filePath) !== entry) return;
-    let current = 0;
-    try { current = fs.statSync(filePath).size; } catch (e) { watchPending.delete(filePath); return; }
-    if (current !== entry.size) {
-      scheduleWatchJob(filePath, current);
+function scheduleWatchJob(filePath, size, mtimeMs = 0) {
+  const key = watchKeyFor(filePath);
+  const existing = watchPending.get(key);
+  if (existing && existing.timer) {
+    // Throttle event storms during active writes: skip resetting if we just checked <400ms ago.
+    if (Date.now() - existing.lastCheckedAt < 400) return;
+    clearTimeout(existing.timer);
+  }
+  const entry = { size, mtimeMs, lastCheckedAt: Date.now(), timer: null };
+  watchPending.set(key, entry);
+  entry.timer = setTimeout(async () => {
+    if (watchPending.get(key) !== entry) return;
+    let st;
+    try { st = await fs.promises.stat(filePath); } catch { watchPending.delete(key); return; }
+    if (st.size !== entry.size || (entry.mtimeMs && st.mtimeMs !== entry.mtimeMs)) {
+      scheduleWatchJob(filePath, st.size, st.mtimeMs);
       return;
     }
-    watchPending.delete(filePath);
+    watchPending.delete(key);
     queueWatchFile(filePath);
   }, 3000);
 }
@@ -1364,20 +1524,17 @@ function startWatcher() {
 
   watchDir = dir;
   try {
-    watchHandle = fs.watch(dir, { persistent: false }, (eventType, filename) => {
+    watchHandle = fs.watch(dir, { persistent: false }, (_eventType, filename) => {
       if (!filename) return;
       const full = path.join(dir, String(filename));
       if (isIgnoredWatchFile(full)) return;
-      let size = 0;
-      try {
-        const st = fs.statSync(full);
-        if (!st.isFile()) return;
-        size = st.size;
-      } catch (e) {
-        return;
-      }
-      if (size <= 0) return;
-      scheduleWatchJob(full, size);
+      const key = watchKeyFor(full);
+      const pending = watchPending.get(key);
+      if (pending && (Date.now() - pending.lastCheckedAt) < 400) return;
+      fs.promises.stat(full).then((st) => {
+        if (!st.isFile() || st.size <= 0) return;
+        scheduleWatchJob(full, st.size, st.mtimeMs);
+      }).catch(() => {});
     });
     watchHandle.on('error', (err) => {
       watchError = err && err.message ? err.message : 'Watch folder error.';
@@ -1470,7 +1627,7 @@ ipcMain.handle('compress-select-files', async (event) => {
     properties: ['openFile', 'multiSelections'],
     title: 'Select Video Files',
     filters: [
-      { name: 'Video Files', extensions: ['mp4', 'mkv', 'webm', 'mov', 'avi', 'm4v', 'flv', 'ts'] },
+      { name: 'Video Files', extensions: ['mp4', 'mkv', 'webm', 'mov', 'avi', 'm4v', 'flv', 'ts', 'wmv', 'mpg', 'mpeg', 'm2ts', 'mts', '3gp', 'ogv', 'vob'] },
       { name: 'All Files', extensions: ['*'] }
     ]
   });
@@ -1535,6 +1692,8 @@ ctx.compressEnqueue = enqueue;
 ctx.compressGetCapabilities = getCapabilities;
 ctx.compressDetectCrop = detectCrop;
 ctx.compressPreview = runPreview;
+ctx.invalidateCompressCapabilities = invalidateCapabilitiesCache;
+ctx.getCachedFastH264Encoder = getCachedFastH264Encoder;
 
 // Start the watcher once settings exist (they are loaded in app.whenReady, before windows open).
 function ensureWatcherStarted(attempt = 0) {

@@ -42,9 +42,14 @@ let abortController = null;
 let rafId = 0;
 let isPlaying = false;
 
+let lastClockText = '';
+let lastAriaPct = -1;
+
 const session = {
   originalPath: '',
   compressedPath: '',
+  originalSize: 0,
+  compressedSize: 0,
   startSeconds: 0,
   speed: 1,
   loopEnd: 0,
@@ -205,7 +210,11 @@ function setMode(mode) {
   const isWipe = session.mode === 'wipe';
   videosEl.dataset.mode = session.mode;
   dividerEl.hidden = !isWipe;
-  if (clipEl) clipEl.style.clipPath = isWipe ? `inset(0 ${100 - session.wipe}% 0 0)` : '';
+  if (clipEl) {
+    const clipVal = isWipe ? `inset(0 ${100 - session.wipe}% 0 0)` : '';
+    clipEl.style.clipPath = clipVal;
+    clipEl.style.webkitClipPath = clipVal;
+  }
   modeBtn.innerHTML = `${isWipe ? ICONS.columns : ICONS.wipe}<span>${isWipe ? 'Side by side' : 'Wipe split'}</span>`;
   modeBtn.setAttribute('aria-pressed', isWipe ? 'false' : 'true');
   if (modeHintEl) {
@@ -246,17 +255,27 @@ function updateProgress(current, length) {
   const pct = total > 0 ? clampPercent((current / total) * 100) : 0;
   if (scrubFill) scrubFill.style.width = `${pct}%`;
   if (scrubThumb) scrubThumb.style.left = `${pct}%`;
-  if (scrubEl) {
-    scrubEl.setAttribute('aria-valuenow', String(Math.round(pct)));
-    scrubEl.setAttribute('aria-valuetext', `${clockTime(current)} of ${clockTime(total)}`);
+  const roundedPct = Math.round(pct);
+  const clockText = `${clockTime(current)} / ${clockTime(total)}`;
+  if (scrubEl && roundedPct !== lastAriaPct) {
+    lastAriaPct = roundedPct;
+    scrubEl.setAttribute('aria-valuenow', String(roundedPct));
   }
-  if (timeEl) timeEl.textContent = `${clockTime(current)} / ${clockTime(total)}`;
+  if (clockText !== lastClockText) {
+    lastClockText = clockText;
+    if (scrubEl) scrubEl.setAttribute('aria-valuetext', `${clockTime(current)} of ${clockTime(total)}`);
+    if (timeEl) timeEl.textContent = clockText;
+  }
 }
 
 function syncOriginal(force) {
   if (!originalVideo || !compressedVideo) return;
   if (!force && !isPlaying) return;
-  const target = originalTimeFor(compressedVideo.currentTime);
+  let target = originalTimeFor(compressedVideo.currentTime);
+  const origDur = Number(originalVideo.duration);
+  if (Number.isFinite(origDur) && origDur > 0) {
+    target = Math.max(0, Math.min(origDur, target));
+  }
   if (force || Math.abs(originalVideo.currentTime - target) > DRIFT_LIMIT) {
     try {
       originalVideo.currentTime = target;
@@ -275,7 +294,9 @@ function tick() {
     syncOriginal(false);
   }
   updateProgress(compressedVideo.currentTime, length);
-  rafId = requestAnimationFrame(tick);
+  if (isPlaying && !rafId) {
+    rafId = requestAnimationFrame(tick);
+  }
 }
 
 function startTicker() {
@@ -298,16 +319,22 @@ function setPlayingUI(playing) {
 
 function playBoth() {
   if (!compressedVideo || !originalVideo) return;
+  const opened = overlay;
   syncOriginal(true);
   Promise.all([
     compressedVideo.play(),
     originalVideo.play().catch(() => {})
   ])
     .then(() => {
+      if (overlay !== opened || !compressedVideo || compressedVideo.paused) return;
       setPlayingUI(true);
       startTicker();
     })
-    .catch((err) => showError('Playback could not start', err));
+    .catch((err) => {
+      if (overlay !== opened) return;
+      if (err && err.name === 'AbortError') return;
+      showError('Playback could not start', err);
+    });
 }
 
 function pauseBoth() {
@@ -348,7 +375,17 @@ function probeSafe(filePath) {
 
 function fillSizes() {
   const opened = overlay;
-  Promise.all([probeSafe(session.originalPath), probeSafe(session.compressedPath)]).then(([originalProbe, compressedProbe]) => {
+  const hasOrig = Number(session.originalSize) > 0;
+  const hasComp = Number(session.compressedSize) > 0;
+  if (hasOrig && hasComp) {
+    if (originalTag) originalTag.textContent = `Original · ${formatBytes(session.originalSize)}`;
+    if (compressedTag) compressedTag.textContent = `Compressed · ${formatBytes(session.compressedSize)}`;
+    return;
+  }
+  Promise.all([
+    hasOrig ? Promise.resolve({ size: session.originalSize }) : probeSafe(session.originalPath),
+    hasComp ? Promise.resolve({ size: session.compressedSize }) : probeSafe(session.compressedPath)
+  ]).then(([originalProbe, compressedProbe]) => {
     if (overlay !== opened) return; // closed, or another pair was opened meanwhile
     const originalSize = originalProbe && Number(originalProbe.size) > 0 ? ` · ${formatBytes(originalProbe.size)}` : '';
     const compressedSize = compressedProbe && Number(compressedProbe.size) > 0 ? ` · ${formatBytes(compressedProbe.size)}` : '';
@@ -398,12 +435,16 @@ function resetSession() {
   lastFocused = null;
   session.originalPath = '';
   session.compressedPath = '';
+  session.originalSize = 0;
+  session.compressedSize = 0;
   session.startSeconds = 0;
   session.speed = 1;
   session.loopEnd = 0;
   session.mode = 'wipe';
   session.wipe = 50;
   session.zoom = 1;
+  lastClockText = '';
+  lastAriaPct = -1;
 }
 
 function closeCompare() {
@@ -499,13 +540,17 @@ function wireEvents(wrap, controller) {
 
   // Wipe handle: pointer drag (mouse, touch, pen) plus keyboard (handled above).
   let dragging = false;
-  const moveTo = (clientX) => {
-    const rect = videosEl.getBoundingClientRect();
-    if (!rect.width) return;
-    applyWipe(((clientX - rect.left) / rect.width) * 100);
+  let wipeRect = null;
+  let wipeRaf = 0;
+  let latestWipeX = 0;
+  const applyWipeFromLatest = () => {
+    wipeRaf = 0;
+    if (!wipeRect || !wipeRect.width) return;
+    applyWipe(((latestWipeX - wipeRect.left) / wipeRect.width) * 100);
   };
   dividerEl.addEventListener('pointerdown', (event) => {
     dragging = true;
+    wipeRect = videosEl.getBoundingClientRect();
     try {
       dividerEl.setPointerCapture(event.pointerId);
     } catch (_) { /* ignore */ }
@@ -513,10 +558,14 @@ function wireEvents(wrap, controller) {
     event.preventDefault();
   }, { signal });
   dividerEl.addEventListener('pointermove', (event) => {
-    if (dragging) moveTo(event.clientX);
+    if (!dragging) return;
+    latestWipeX = event.clientX;
+    if (!wipeRaf) wipeRaf = requestAnimationFrame(applyWipeFromLatest);
   }, { signal });
   const endDrag = () => {
     dragging = false;
+    wipeRect = null;
+    if (wipeRaf) { cancelAnimationFrame(wipeRaf); wipeRaf = 0; }
     dividerEl.classList.remove('is-dragging');
   };
   dividerEl.addEventListener('pointerup', endDrag, { signal });
@@ -525,23 +574,34 @@ function wireEvents(wrap, controller) {
 
   // Scrub bar: click/drag to seek the shared timeline.
   let scrubbing = false;
-  const seekTo = (clientX) => {
-    const rect = scrubEl.getBoundingClientRect();
-    if (!rect.width) return;
-    seekPair(((clientX - rect.left) / rect.width) * loopLength());
+  let scrubRect = null;
+  let scrubRaf = 0;
+  let latestScrubX = 0;
+  const seekFromLatest = () => {
+    scrubRaf = 0;
+    if (!scrubRect || !scrubRect.width) return;
+    seekPair(((latestScrubX - scrubRect.left) / scrubRect.width) * loopLength());
   };
   scrubEl.addEventListener('pointerdown', (event) => {
     scrubbing = true;
+    scrubRect = scrubEl.getBoundingClientRect();
+    latestScrubX = event.clientX;
     try {
       scrubEl.setPointerCapture(event.pointerId);
     } catch (_) { /* ignore */ }
-    seekTo(event.clientX);
+    seekFromLatest();
     event.preventDefault();
   }, { signal });
   scrubEl.addEventListener('pointermove', (event) => {
-    if (scrubbing) seekTo(event.clientX);
+    if (!scrubbing) return;
+    latestScrubX = event.clientX;
+    if (!scrubRaf) scrubRaf = requestAnimationFrame(seekFromLatest);
   }, { signal });
-  const endScrub = () => { scrubbing = false; };
+  const endScrub = () => {
+    scrubbing = false;
+    scrubRect = null;
+    if (scrubRaf) { cancelAnimationFrame(scrubRaf); scrubRaf = 0; }
+  };
   scrubEl.addEventListener('pointerup', endScrub, { signal });
   scrubEl.addEventListener('pointercancel', endScrub, { signal });
   scrubEl.addEventListener('lostpointercapture', endScrub, { signal });
@@ -562,7 +622,12 @@ function wireEvents(wrap, controller) {
       stopTicker();
     }
   }, { signal });
-  compressedVideo.addEventListener('ended', () => pauseBoth(), { signal });
+  compressedVideo.addEventListener('ended', () => {
+    if (isPlaying) {
+      seekPair(0);
+      playBoth();
+    }
+  }, { signal });
 
   for (const [video, label] of [[originalVideo, 'Original'], [compressedVideo, 'Compressed']]) {
     video.addEventListener('error', () => {
@@ -582,6 +647,8 @@ function openCompare(payload) {
 
   session.originalPath = payload.originalPath;
   session.compressedPath = payload.compressedPath;
+  session.originalSize = Number(payload.originalSize) || 0;
+  session.compressedSize = Number(payload.compressedSize) || 0;
   session.startSeconds = Math.max(0, Number(payload.startSeconds) || 0);
   session.speed = Number(payload.speedFactor) > 0 ? Number(payload.speedFactor) : 1;
   session.loopEnd = Math.max(0, Number(payload.duration) || 0);
@@ -613,15 +680,17 @@ function openCompare(payload) {
       compressedVideo.load();
 
       originalVideo.addEventListener('loadedmetadata', () => {
+        if (overlay !== wrap) return;
         try {
           originalVideo.currentTime = session.startSeconds;
           originalVideo.playbackRate = session.speed || 1;
         } catch (_) { /* ignore */ }
         syncOriginal(true);
-      }, { once: true });
+      }, { once: true, signal: abortController.signal });
       compressedVideo.addEventListener('loadedmetadata', () => {
+        if (overlay !== wrap) return;
         updateProgress(0, loopLength());
-      }, { once: true });
+      }, { once: true, signal: abortController.signal });
     })
     .catch((err) => {
       if (overlay === wrap) showError('Could not open these files for playback', err);

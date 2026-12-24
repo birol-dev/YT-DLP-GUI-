@@ -6,12 +6,12 @@ const fs = require('fs');
 const https = require('https');
 const os = require('os');
 const ctx = require('./ctx');
-const { createOutputTracker } = require('./ytdlp-output');
+const { createOutputTracker, createLineSplitter } = require('./ytdlp-output');
 
 // Video Divider Helpers & Handlers
 
 // Windows device names cannot be used as file names (with or without an extension).
-const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
+const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\s*\..*)?$/i;
 const MAX_FILENAME_LENGTH = 100;
 
 // Unicode-safe: letters/digits of every script are kept, only characters that are
@@ -37,6 +37,7 @@ function sanitizeFilename(name, fallback = 'untitled') {
 // Containers that can hold re-encoded H.264 + AAC. Anything else (webm, avi, flv, ...)
 // is written as .mp4 whenever the output is re-encoded.
 const H264_CONTAINER_EXTENSIONS = new Set(['.mp4', '.mov', '.m4v', '.mkv']);
+const FASTSTART_EXTENSIONS = new Set(['.mp4', '.mov', '.m4v']);
 
 function getReencodeExtension(ext) {
   const normalized = String(ext || '').toLowerCase();
@@ -93,25 +94,31 @@ function probeLocalVideo(filePath, headers = null) {
     }
   }
 
-  // Check LRU cache
   const cached = ctx.probeMetadataCache.get(cacheKey);
   if (cached) {
     return Promise.resolve(cached);
   }
 
-  // Check if identical probe is already in-flight
   if (ctx.inFlightProbes.has(cacheKey)) {
     return ctx.inFlightProbes.get(cacheKey);
   }
 
   const probePromise = new Promise((resolve, reject) => {
     const ffmpegPath = ctx.getFfmpegPath();
-    const args = [];
+    const args = [
+      '-hide_banner',
+      '-nostdin',
+      '-probesize', isRemote ? '524288' : '1000000',
+      '-analyzeduration', isRemote ? '1500000' : '1000000'
+    ];
+    if (isRemote) {
+      args.push('-rw_timeout', '3500000');
+    }
     if (headers && headers.length > 0) {
       args.push('-headers', headers.join('\r\n') + '\r\n');
     }
     args.push('-i', filePath);
-    const proc = spawn(ffmpegPath, args);
+    const proc = spawn(ffmpegPath, args, { windowsHide: true });
     ctx.registerProcess(proc, { isYtDlp: false, group: 'probe' });
 
     let settled = false;
@@ -140,17 +147,23 @@ function probeLocalVideo(filePath, headers = null) {
     };
 
     const killTimeout = setTimeout(() => {
-      try {
-        proc.kill('SIGKILL');
-      } catch (e) {
-        try { proc.kill(); } catch (e2) {}
+      if (typeof ctx.killProcessTree === 'function') {
+        ctx.killProcessTree(proc).catch(() => {});
+      } else {
+        try { proc.kill('SIGKILL'); } catch { try { proc.kill(); } catch {} }
       }
       finish(emptyMeta());
     }, 4000);
 
-    proc.stderr.on('data', (d) => { stderr += d.toString(); });
+    proc.stderr.on('data', (d) => {
+      if (stderr.length < 65536) {
+        stderr += d.toString();
+        if (stderr.length > 65536) stderr = stderr.slice(0, 65536);
+      }
+    });
     proc.on('close', () => {
-      const durationMatch = stderr.match(/Duration:\s*(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?/);
+      if (settled) return;
+      const durationMatch = stderr.match(/Duration:\s*(\d+):(\d{2}):(\d{2})(?:\.(\d+))?/);
       let duration = 0;
       if (durationMatch) {
         const hours = parseInt(durationMatch[1], 10);
@@ -164,13 +177,16 @@ function probeLocalVideo(filePath, headers = null) {
         duration = hours * 3600 + minutes * 60 + seconds + ms;
       }
 
-      const videoLine = stderr.split('\n').find(line => line.includes('Video:'));
+      const lines = stderr.split(/\r?\n/);
+      const streamVideoLines = lines.filter((line) => /^\s*Stream\s+#\d+:\d+[^:]*:\s*Video:/i.test(line));
+      const videoLine = streamVideoLines.find((line) => !/attached pic/i.test(line)) || streamVideoLines[0];
+
       let width = 0;
       let height = 0;
       let vcodec = 'Unknown';
       let fps = 0;
       if (videoLine) {
-        const resMatch = videoLine.match(/\b(\d{2,5})x(\d{2,5})\b/);
+        const resMatch = videoLine.match(/(?:,\s*|\s)(\d{2,5})x(\d{2,5})(?=[,\s\[]|$)/);
         if (resMatch) {
           width = parseInt(resMatch[1], 10);
           height = parseInt(resMatch[2], 10);
@@ -179,13 +195,13 @@ function probeLocalVideo(filePath, headers = null) {
         if (codecMatch) {
           vcodec = codecMatch[1];
         }
-        const fpsMatch = videoLine.match(/\b([0-9.]+)\s*fps\b/);
+        const fpsMatch = videoLine.match(/\b([0-9.]+)\s*fps\b/) || videoLine.match(/\b([0-9.]+)\s*tbr\b/);
         if (fpsMatch) {
           fps = parseFloat(fpsMatch[1]);
         }
       }
 
-      const audioLine = stderr.split('\n').find(line => line.includes('Audio:'));
+      const audioLine = lines.find((line) => /^\s*Stream\s+#\d+:\d+[^:]*:\s*Audio:/i.test(line));
       let acodec = 'None';
       if (audioLine) {
         const audioMatch = audioLine.match(/Audio:\s*([a-zA-Z0-9_-]+)/);
@@ -194,20 +210,13 @@ function probeLocalVideo(filePath, headers = null) {
         }
       }
 
-      let size = currentSize;
-      if (!size && !isRemote) {
-        try {
-          size = fs.statSync(filePath).size;
-        } catch (e) {}
-      }
-
       const hasUsefulMetadata = duration > 0 || width > 0 || vcodec !== 'Unknown' || acodec !== 'None';
       finish({
         duration,
         width,
         height,
         filename: path.basename(filePath),
-        size,
+        size: currentSize,
         vcodec,
         fps,
         acodec,
@@ -229,49 +238,53 @@ function probeLocalVideo(filePath, headers = null) {
 
 function parseFfmpegProgress(stderrLine, totalDuration) {
   if (!totalDuration || totalDuration <= 0) return null;
-  const match = stderrLine.match(/time=\s*(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?/);
-  if (match) {
-    const hours = parseInt(match[1], 10);
-    const minutes = parseInt(match[2], 10);
-    const seconds = parseInt(match[3], 10);
-    let ms = 0;
-    if (match[4]) {
-      const fraction = match[4];
-      ms = parseInt(fraction, 10) / Math.pow(10, fraction.length);
-    }
-    const currentSeconds = hours * 3600 + minutes * 60 + seconds + ms;
-    const progress = Math.min(100, Math.max(0, (currentSeconds / totalDuration) * 100));
-    return progress;
+  const matches = [...String(stderrLine || '').matchAll(/time=\s*(\d+):(\d{2}):(\d{2})(?:\.(\d+))?/g)];
+  if (matches.length === 0) return null;
+  const match = matches[matches.length - 1];
+  const hours = parseInt(match[1], 10);
+  const minutes = parseInt(match[2], 10);
+  const seconds = parseInt(match[3], 10);
+  let ms = 0;
+  if (match[4]) {
+    const fraction = match[4];
+    ms = parseInt(fraction, 10) / Math.pow(10, fraction.length);
   }
-  return null;
+  const currentSeconds = hours * 3600 + minutes * 60 + seconds + ms;
+  return Math.min(100, Math.max(0, (currentSeconds / totalDuration) * 100));
 }
 
-function runSingleFfmpegJob(job, win, jobIndex, totalJobs) {
+function runSingleFfmpegJob(job, win, progressState) {
   return new Promise((resolve, reject) => {
     const ffmpegPath = ctx.getFfmpegPath();
     const args = job.args;
-    
+    const jobStartedAt = Date.now();
+
     if (win && !win.isDestroyed()) win.webContents.send('divide-status', `[FFmpeg] Spawning: ${ffmpegPath} ${args.join(' ')}`);
-    const proc = spawn(ffmpegPath, args);
+    const proc = spawn(ffmpegPath, args, { windowsHide: true });
     ctx.registerProcess(proc, { isYtDlp: false, group: 'divide' });
     let stderr = '';
-    
-    proc.stderr.on('data', (data) => {
-      const text = data.toString();
-      stderr = (stderr + text).slice(-8000);
-      
+
+    const lineSplitter = createLineSplitter((line) => {
       if (job.duration) {
-        const progress = parseFfmpegProgress(text, job.duration);
+        const progress = parseFfmpegProgress(line, job.duration);
         if (progress !== null) {
-          const overallProgress = (jobIndex / totalJobs) * 100 + (progress / totalJobs);
-          if (win && !win.isDestroyed()) win.webContents.send('divide-progress', Math.round(overallProgress));
+          progressState.onJobProgress(progress);
         }
       }
     });
-    
+
+    proc.stderr.on('data', (data) => {
+      const text = data.toString();
+      stderr = (stderr + text).slice(-8000);
+      lineSplitter.push(text);
+    });
+
     proc.on('close', (code) => {
+      lineSplitter.end();
       if (code === null || ctx.wasProcessStopped(proc)) {
-        // Killed (user cancelled / channel switch; Windows taskkill reports a non-null code) - not a real ffmpeg failure
+        if (job.outputPath) {
+          try { fs.unlinkSync(job.outputPath); } catch {}
+        }
         const cancelled = new Error('Division cancelled.');
         cancelled.cancelled = true;
         reject(cancelled);
@@ -280,18 +293,29 @@ function runSingleFfmpegJob(job, win, jobIndex, totalJobs) {
           const dir = path.dirname(job.outputPattern);
           const ext = path.extname(job.outputPattern);
           const files = fs.readdirSync(dir)
-            .filter(f => /^part\d+\./.test(f) && f.endsWith(ext))
-            .map(f => path.join(dir, f));
+            .filter((f) => /^part\d+/.test(f) && (!ext || f.endsWith(ext)))
+            .filter((f) => {
+              try { return fs.statSync(path.join(dir, f)).mtimeMs >= jobStartedAt - 2000; } catch { return true; }
+            })
+            .sort((a, b) => {
+              const na = parseInt((a.match(/^part(\d+)/) || [])[1] || '0', 10);
+              const nb = parseInt((b.match(/^part(\d+)/) || [])[1] || '0', 10);
+              return na - nb;
+            })
+            .map((f) => path.join(dir, f));
           resolve(files);
         } else {
           resolve(job.outputPath);
         }
       } else {
+        if (job.outputPath) {
+          try { fs.unlinkSync(job.outputPath); } catch {}
+        }
         const detail = stderr.trim().split(/\r\n|\n|\r/).slice(-4).join('\n');
         reject(new Error(`FFmpeg exited with code ${code}${detail ? `\n${detail}` : ''}`));
       }
     });
-    
+
     proc.on('error', (err) => {
       reject(err);
     });
@@ -299,26 +323,75 @@ function runSingleFfmpegJob(job, win, jobIndex, totalJobs) {
 }
 
 async function runFfmpegQueue(jobs, win) {
-  const filePaths = [];
-  for (let i = 0; i < jobs.length; i++) {
-    const job = jobs[i];
-    if (win && !win.isDestroyed()) win.webContents.send('divide-status', `[Job ${i+1}/${jobs.length}] Running: ${job.label}`);
-    
-    try {
-      const outputFilePath = await runSingleFfmpegJob(job, win, i, jobs.length);
-      if (outputFilePath) {
-        if (Array.isArray(outputFilePath)) {
-          filePaths.push(...outputFilePath);
-        } else {
-          filePaths.push(outputFilePath);
-        }
+  const total = jobs.length;
+  const progresses = new Array(total).fill(0);
+  const results = new Array(total);
+  let lastSentPct = -1;
+
+  const emitProgress = () => {
+    const sum = progresses.reduce((a, b) => a + b, 0);
+    const rounded = Math.min(100, Math.max(0, Math.round(sum / Math.max(1, total))));
+    if (rounded !== lastSentPct) {
+      lastSentPct = rounded;
+      if (win && !win.isDestroyed()) win.webContents.send('divide-progress', rounded);
+    }
+  };
+
+  const concurrency = Math.min(total, Math.max(1, Math.min(4, os.cpus().length)));
+  let nextIdx = 0;
+
+  async function worker() {
+    while (nextIdx < total) {
+      const i = nextIdx++;
+      const job = jobs[i];
+      if (win && !win.isDestroyed()) win.webContents.send('divide-status', `[Job ${i + 1}/${total}] Running: ${job.label}`);
+      try {
+        const out = await runSingleFfmpegJob(job, win, {
+          onJobProgress: (pct) => {
+            progresses[i] = pct;
+            emitProgress();
+          }
+        });
+        progresses[i] = 100;
+        emitProgress();
+        results[i] = out;
+      } catch (err) {
+        if (err && err.cancelled) throw err;
+        throw new Error(`Job ${i + 1} failed: ${err.message}`);
       }
-    } catch (err) {
-      if (err && err.cancelled) throw err;
-      throw new Error(`Job ${i+1} failed: ${err.message}`);
     }
   }
+
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+  const filePaths = [];
+  for (const r of results) {
+    if (!r) continue;
+    if (Array.isArray(r)) filePaths.push(...r);
+    else filePaths.push(r);
+  }
   return filePaths;
+}
+
+function buildFastVideoEncodeArgs(reencodeExt, meta) {
+  const fastEncoder = typeof ctx.getCachedFastH264Encoder === 'function' ? ctx.getCachedFastH264Encoder() : null;
+  const videoArgs = [];
+  if (fastEncoder === 'h264_nvenc') {
+    videoArgs.push('-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', '18', '-pix_fmt', 'yuv420p');
+  } else if (fastEncoder === 'h264_qsv') {
+    videoArgs.push('-c:v', 'h264_qsv', '-global_quality', '18', '-pix_fmt', 'nv12');
+  } else if (fastEncoder === 'h264_amf') {
+    videoArgs.push('-c:v', 'h264_amf', '-quality', 'balanced', '-qp_i', '18', '-qp_p', '18', '-pix_fmt', 'yuv420p');
+  } else if (fastEncoder === 'h264_videotoolbox') {
+    videoArgs.push('-c:v', 'h264_videotoolbox', '-q:v', '65', '-pix_fmt', 'yuv420p');
+  } else {
+    videoArgs.push('-c:v', 'libx264', '-preset', 'faster', '-threads', '0', '-crf', '18', '-pix_fmt', 'yuv420p');
+  }
+
+  const canCopyAac = meta && String(meta.acodec || '').toLowerCase() === 'aac' && H264_CONTAINER_EXTENSIONS.has(String(reencodeExt).toLowerCase());
+  const audioArgs = canCopyAac ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '192k'];
+  const extraArgs = FASTSTART_EXTENSIONS.has(String(reencodeExt).toLowerCase()) ? ['-movflags', '+faststart'] : [];
+  return [...videoArgs, ...audioArgs, ...extraArgs];
 }
 
 // IPC Handlers
@@ -327,7 +400,7 @@ ipcMain.handle('select-video-file', async (event) => {
   const result = await dialog.showOpenDialog(win, {
     properties: ['openFile'],
     filters: [
-      { name: 'Video Files', extensions: ['mp4', 'webm', 'mkv', 'mov', 'avi', 'mpv', 'flv'] }
+      { name: 'Video Files', extensions: ['mp4', 'webm', 'mkv', 'mov', 'avi', 'm4v', 'flv', 'ts', 'wmv', 'mpg'] }
     ],
     title: 'Select Video File'
   });
@@ -337,11 +410,12 @@ ipcMain.handle('select-video-file', async (event) => {
   return null;
 });
 
-ipcMain.handle('get-file-url', (event, filePath) => {
+ipcMain.handle('get-file-url', (_event, filePath) => {
+  if (!filePath || typeof filePath !== 'string') return '';
   return pathToFileURL(filePath).href;
 });
 
-ipcMain.handle('probe-local-video', async (event, filePath) => {
+ipcMain.handle('probe-local-video', async (_event, filePath) => {
   try {
     return await probeLocalVideo(filePath);
   } catch (err) {
@@ -350,10 +424,22 @@ ipcMain.handle('probe-local-video', async (event, filePath) => {
   }
 });
 
-ipcMain.on('divider-import-url', async (event, { url, quality }) => {
+ipcMain.on('divider-import-url', async (event, payload) => {
+  const { url, quality } = payload || {};
   const win = BrowserWindow.fromWebContents(event.sender);
   if (ctx.isYtDlpSwitchInProgress(win, 'download-error')) return;
 
+  const send = (channel, data) => {
+    if (typeof ctx.safeSend === 'function') ctx.safeSend(win, channel, data);
+    else if (win && !win.isDestroyed()) win.webContents.send(channel, data);
+  };
+
+  if (!url || typeof url !== 'string' || !url.trim()) {
+    send('download-error', '[DIVIDER IMPORT] Invalid URL.');
+    return;
+  }
+
+  const cancelToken = typeof ctx.getDownloadCancelToken === 'function' ? ctx.getDownloadCancelToken() : null;
   const baseDir = ctx.settings.downloadDir || app.getPath('downloads');
   const sourcesDir = path.join(baseDir, 'yt-divided', 'sources');
   
@@ -361,25 +447,34 @@ ipcMain.on('divider-import-url', async (event, { url, quality }) => {
     fs.mkdirSync(sourcesDir, { recursive: true });
   }
 
-  const outPath = path.join(sourcesDir, '%(title)s.%(ext)s');
-  const args = await ctx.buildVideoDownloadArgs({ url, quality, outPath });
+  const outPath = path.join(sourcesDir, '%(title).100B.%(ext)s');
+  const args = await ctx.buildVideoDownloadArgs({ url: url.trim(), quality, outPath });
+  if ((cancelToken !== null && ctx.getDownloadCancelToken && cancelToken !== ctx.getDownloadCancelToken()) || ctx.ytDlpChannelSwitchInProgress) {
+    return;
+  }
   args.unshift('--no-playlist'); // one source video, even when the link also names a playlist
 
-  const send = (channel, payload) => {
-    if (typeof ctx.safeSend === 'function') ctx.safeSend(win, channel, payload);
-    else if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
-  };
   send('download-status', `[DIVIDER IMPORT] Starting source download for ${url}...`);
   
   const ytDlpPath = ctx.getYtDlpPath();
   const downloadStartedAt = Date.now();
-  const ytProcess = spawn(ytDlpPath, args);
+  let ytProcess;
+  try {
+    ytProcess = spawn(ytDlpPath, args, { windowsHide: true });
+  } catch (err) {
+    send('download-error', `[DIVIDER IMPORT] Failed to start yt-dlp: ${err.message}`);
+    return;
+  }
   ctx.registerYtDlpProcess(ytProcess, { group: 'divide' });
   const throttledProgress = ctx.createThrottledProgressSender(win, 'download-progress', 50);
   const output = createOutputTracker();
   let finalPath = '';
+  let stderrTail = '';
+  let settled = false;
 
   ytProcess.on('error', (err) => {
+    if (settled) return;
+    settled = true;
     throttledProgress.flush();
     send('download-error', `[DIVIDER IMPORT] Failed to start yt-dlp: ${err.message}`);
   });
@@ -389,15 +484,24 @@ ipcMain.on('divider-import-url', async (event, { url, quality }) => {
     output.push(text);
   });
 
-  ytProcess.stderr.on('data', (data) => throttledProgress.push(data.toString()));
+  ytProcess.stderr.on('data', (data) => {
+    const text = data.toString();
+    stderrTail = (stderrTail + text).slice(-4096);
+    throttledProgress.push(text);
+  });
   
-  ytProcess.on('close', async (code) => {
+  ytProcess.on('close', async (code, signal) => {
+    if (settled) return;
+    settled = true;
     throttledProgress.flush();
     if (code === 0) {
       finalPath = ctx.resolveFinalDownloadPath(output.end().filePath, sourcesDir, downloadStartedAt);
       if (finalPath && fs.existsSync(finalPath)) {
         try {
           const meta = await probeLocalVideo(finalPath);
+          if ((cancelToken !== null && ctx.getDownloadCancelToken && cancelToken !== ctx.getDownloadCancelToken()) || ctx.ytDlpChannelSwitchInProgress) {
+            return;
+          }
           send('divider-import-complete', {
             filePath: finalPath,
             title: meta.filename,
@@ -410,23 +514,46 @@ ipcMain.on('divider-import-url', async (event, { url, quality }) => {
       } else {
         send('download-error', `[DIVIDER IMPORT] Could not find completed download file.`);
       }
-    } else if (code === null || ctx.wasProcessStopped(ytProcess)) {
-      // Killed (user cancelled / channel switch) - the process registry already notified the renderer
     } else {
-      send('download-error', `[DIVIDER IMPORT] yt-dlp failed with code ${code}`);
+      const tailLine = stderrTail.trim().split(/\r?\n/).filter(Boolean).pop() || '';
+      if (typeof ctx.reportAbnormalDownloadExit === 'function') {
+        ctx.reportAbnormalDownloadExit(win, ytProcess, code, signal, '[DIVIDER IMPORT]', `[DIVIDER IMPORT] yt-dlp failed with code ${code}${tailLine ? `: ${tailLine}` : ''}`);
+      } else if (!ctx.wasProcessStopped(ytProcess)) {
+        send('download-error', `[DIVIDER IMPORT] yt-dlp failed with code ${code}${tailLine ? `: ${tailLine}` : ''}`);
+      }
     }
   });
 });
 
-ipcMain.on('divide-video', async (event, { inputPath, mode, options }) => {
+let isDivideBusy = false;
+
+ipcMain.on('divide-video', async (event, payload) => {
   const win = BrowserWindow.fromWebContents(event.sender);
-  const send = (channel, payload) => {
-    if (typeof ctx.safeSend === 'function') ctx.safeSend(win, channel, payload);
-    else if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
+  const send = (channel, data) => {
+    if (typeof ctx.safeSend === 'function') ctx.safeSend(win, channel, data);
+    else if (win && !win.isDestroyed()) win.webContents.send(channel, data);
   };
+
+  if (isDivideBusy) {
+    send('divide-error', 'A video division task is already in progress.');
+    return;
+  }
+
+  const { inputPath, mode, options } = payload || {};
+  if (!inputPath || typeof inputPath !== 'string' || !mode || typeof mode !== 'string') {
+    send('divide-error', 'Invalid divide request.');
+    return;
+  }
+
+  isDivideBusy = true;
+  const cancelToken = typeof ctx.getDownloadCancelToken === 'function' ? ctx.getDownloadCancelToken() : null;
   send('divide-status', `[DIVIDER] Initializing video divider in ${mode.toUpperCase()} mode...`);
   
   try {
+    const opts = options || {};
+    if (!['fast', 'precise', 'chunks', 'spatial'].includes(mode)) {
+      throw new Error(`Unknown divide mode: ${mode}`);
+    }
     const jobs = [];
     const ext = path.extname(inputPath);
     // Re-encoded outputs (H.264 + AAC) cannot go into every container (e.g. .webm), so
@@ -434,74 +561,101 @@ ipcMain.on('divide-video', async (event, { inputPath, mode, options }) => {
     const reencodeExt = getReencodeExtension(ext);
     const baseName = path.basename(inputPath, ext);
     const sanitizedBase = sanitizeFilename(baseName);
-    if ((mode === 'fast' || mode === 'precise') && !(options.endTimeSeconds > options.startTimeSeconds)) {
-      throw new Error('The end of the cut must be after its start.');
+    if (mode === 'fast' || mode === 'precise') {
+      const startSec = Number(opts.startTimeSeconds);
+      const endSec = Number(opts.endTimeSeconds);
+      if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || startSec < 0 || !(endSec > startSec)) {
+        throw new Error('The end of the cut must be after its start.');
+      }
     }
     const outputDir = buildDivideOutputDir(inputPath);
 
     if (mode === 'fast') {
       const outputPath = freeOutputPath(outputDir, `${sanitizedBase}_fast_cut`, ext);
-      const duration = options.endTimeSeconds - options.startTimeSeconds;
+      const startSec = Number(opts.startTimeSeconds);
+      const duration = Number(opts.endTimeSeconds) - startSec;
+      const args = ['-y', '-ss', startSec.toFixed(3), '-i', inputPath, '-t', duration.toFixed(3), '-c', 'copy', '-avoid_negative_ts', 'make_zero'];
+      if (FASTSTART_EXTENSIONS.has(ext.toLowerCase())) args.push('-movflags', '+faststart');
+      args.push(outputPath);
       jobs.push({
         label: 'Fast Split',
-        args: ['-y', '-ss', options.startTimeStr, '-i', inputPath, '-t', duration.toFixed(3), '-c', 'copy', outputPath],
+        args,
         outputPath,
-        duration: duration
+        duration
       });
     } else if (mode === 'precise') {
       const outputPath = freeOutputPath(outputDir, `${sanitizedBase}_precise_cut`, reencodeExt);
-      const duration = options.endTimeSeconds - options.startTimeSeconds;
+      const startSec = Number(opts.startTimeSeconds);
+      const duration = Number(opts.endTimeSeconds) - startSec;
+      const encodeArgs = buildFastVideoEncodeArgs(reencodeExt, null);
       jobs.push({
         label: 'Precise Split (Re-encode)',
         // Seeking before -i is just as exact when re-encoding, and skips decoding everything before the cut.
-        args: ['-y', '-ss', options.startTimeStr, '-i', inputPath, '-t', duration.toFixed(3), '-c:v', 'libx264', '-preset', 'faster', '-threads', '0', '-crf', '18', '-c:a', 'aac', outputPath],
+        args: ['-y', '-ss', startSec.toFixed(3), '-i', inputPath, '-t', duration.toFixed(3), ...encodeArgs, outputPath],
         outputPath,
-        duration: duration
+        duration
       });
     } else if (mode === 'chunks') {
-      const outputPattern = path.join(outputDir, `part%03d${ext}`);
+      const seg = Number(opts.segmentTimeSeconds);
+      if (!Number.isFinite(seg) || seg <= 0) {
+        throw new Error('Chunk duration must be greater than 0 seconds.');
+      }
+      const chunkExt = ext || '.mp4';
+      const escapedDir = outputDir.replace(/%/g, '%%');
+      const outputPattern = path.join(escapedDir, `part%03d${chunkExt}`);
+      const realPattern = path.join(outputDir, `part%03d${chunkExt}`);
       if (fs.existsSync(outputDir)) {
         const existing = fs.readdirSync(outputDir);
         for (const f of existing) {
-          if (/^part\d+/.test(f) && f.endsWith(ext)) {
-            try { fs.unlinkSync(path.join(outputDir, f)); } catch(e){}
+          if (/^part\d+/.test(f) && f.endsWith(chunkExt)) {
+            try { fs.unlinkSync(path.join(outputDir, f)); } catch {}
           }
         }
       }
 
       const meta = await probeLocalVideo(inputPath);
+      if (cancelToken !== null && ctx.getDownloadCancelToken && cancelToken !== ctx.getDownloadCancelToken()) {
+        const cancelled = new Error('Division cancelled.');
+        cancelled.cancelled = true;
+        throw cancelled;
+      }
       jobs.push({
         label: 'Equal Chunks Segmentation',
-        args: ['-y', '-i', inputPath, '-c', 'copy', '-f', 'segment', '-segment_time', options.segmentTimeSeconds.toString(), '-reset_timestamps', '1', outputPattern],
+        args: ['-y', '-i', inputPath, '-c', 'copy', '-avoid_negative_ts', 'make_zero', '-f', 'segment', '-segment_time', String(seg), '-reset_timestamps', '1', outputPattern],
         isSegment: true,
-        outputPattern,
+        outputPattern: realPattern,
         duration: meta.duration
       });
     } else if (mode === 'spatial') {
       const regions = [
-        { key: 'left', label: 'Left', filter: 'crop=iw/2:ih:0:0' },
-        { key: 'right', label: 'Right', filter: 'crop=iw/2:ih:iw/2:0' },
-        { key: 'top', label: 'Top', filter: 'crop=iw:ih/2:0:0' },
-        { key: 'bottom', label: 'Bottom', filter: 'crop=iw:ih/2:0:ih/2' }
+        { key: 'left', label: 'Left', filter: 'crop=trunc(iw/4)*2:trunc(ih/2)*2:0:0' },
+        { key: 'right', label: 'Right', filter: 'crop=trunc(iw/4)*2:trunc(ih/2)*2:trunc(iw/4)*2:0' },
+        { key: 'top', label: 'Top', filter: 'crop=trunc(iw/2)*2:trunc(ih/4)*2:0:0' },
+        { key: 'bottom', label: 'Bottom', filter: 'crop=trunc(iw/2)*2:trunc(ih/4)*2:0:trunc(ih/4)*2' }
       ];
 
       if (fs.existsSync(outputDir)) {
         const existing = fs.readdirSync(outputDir);
         for (const f of existing) {
-          if (regions.some(r => f.endsWith(`_${r.key}${reencodeExt}`))) {
-            try { fs.unlinkSync(path.join(outputDir, f)); } catch(e){}
+          if (regions.some((r) => opts[r.key] && f.endsWith(`_${r.key}${reencodeExt}`))) {
+            try { fs.unlinkSync(path.join(outputDir, f)); } catch {}
           }
         }
       }
 
       const meta = await probeLocalVideo(inputPath);
+      if (cancelToken !== null && ctx.getDownloadCancelToken && cancelToken !== ctx.getDownloadCancelToken()) {
+        const cancelled = new Error('Division cancelled.');
+        cancelled.cancelled = true;
+        throw cancelled;
+      }
+      const encodeArgs = buildFastVideoEncodeArgs(reencodeExt, meta);
       for (const region of regions) {
-        if (!options[region.key]) continue;
+        if (!opts[region.key]) continue;
         const outputPath = path.join(outputDir, `${sanitizedBase}_${region.key}${reencodeExt}`);
         jobs.push({
           label: `Spatial Split: ${region.label}`,
-          // Audio is re-encoded to AAC: copying Opus/Vorbis/etc. into .mp4 is not reliable.
-          args: ['-y', '-i', inputPath, '-vf', region.filter, '-c:v', 'libx264', '-preset', 'faster', '-threads', '0', '-crf', '18', '-c:a', 'aac', outputPath],
+          args: ['-y', '-i', inputPath, '-vf', region.filter, ...encodeArgs, outputPath],
           outputPath,
           duration: meta.duration
         });
@@ -526,6 +680,8 @@ ipcMain.on('divide-video', async (event, { inputPath, mode, options }) => {
       console.error('Divide error:', err);
     }
     send('divide-error', err.message || 'An error occurred during division.');
+  } finally {
+    isDivideBusy = false;
   }
 });
 

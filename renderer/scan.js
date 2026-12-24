@@ -81,7 +81,7 @@ if (musicFinderDropZone) {
     e.stopPropagation();
     musicFinderDropZone.classList.remove('dragover');
     if (isScanningMusic) {
-      alert('A music scan is already in progress. Please wait.');
+      appendScanLog('A music scan is already in progress. Please wait.');
       return;
     }
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
@@ -114,7 +114,7 @@ if (musicFinderCard) {
     musicFinderCard.style.borderColor = '';
     musicFinderCard.style.boxShadow = '';
     if (isScanningMusic) {
-      alert('A music scan is already in progress. Please wait.');
+      appendScanLog('A music scan is already in progress. Please wait.');
       return;
     }
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
@@ -252,6 +252,7 @@ export function renderScanResults(results) {
     return;
   }
   
+  const frag = document.createDocumentFragment();
   results.forEach(item => {
     const track = item.track;
     const trackItem = document.createElement('div');
@@ -301,6 +302,7 @@ export function renderScanResults(results) {
       </div>
     `;
 
-    musicFinderTracklist.appendChild(trackItem);
+    frag.appendChild(trackItem);
   });
+  musicFinderTracklist.appendChild(frag);
 }

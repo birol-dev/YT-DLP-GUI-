@@ -18,6 +18,7 @@ let isDividing = false;
 let isDividerImporting = false;
 let dividerLastTargetSeekTime = null;
 let dividerOutputFolder = '';
+let dividerLoadToken = 0;
 
 
 export function getAspectRatioStr(width, height) {
@@ -197,6 +198,7 @@ if (btnDividerReset) {
 
 // Load Video File Source details
 export async function loadDividerSource(filePath) {
+  const token = ++dividerLoadToken;
   const dividerLoading = document.getElementById('divider-loading');
   if (dividerImportZone) dividerImportZone.style.display = 'none';
   if (dividerLoading) dividerLoading.style.display = 'flex';
@@ -205,6 +207,7 @@ export async function loadDividerSource(filePath) {
   try {
     dividerSourcePath = filePath;
     const meta = await window.electronAPI.probeLocalVideo(filePath);
+    if (token !== dividerLoadToken) return false;
     
     dividerDuration = meta.duration;
     dividerStartVal = 0;
@@ -220,6 +223,7 @@ export async function loadDividerSource(filePath) {
     dividerEndInput.value = secondsToHHMMSSWithMs(meta.duration);
     
     const fileUrl = await window.electronAPI.getFileUrl(filePath);
+    if (token !== dividerLoadToken) return false;
     dividerVideoPlayer.src = fileUrl;
     dividerVideoPlayer.load();
     
@@ -290,6 +294,9 @@ export function updateDividerSliderUI() {
 
 let activeDividerDragHandle = null;
 let isScrubbingPlayhead = false;
+let cachedDividerRect = null;
+let pendingDividerDragRaf = false;
+let pendingDividerScrubRaf = false;
 
 export function seekDividerVideoPlayer(time) {
   if (!dividerVideoPlayer || dividerVideoPlayer.style.display === 'none') return;
@@ -336,7 +343,8 @@ export function handleDividerMouseDown(type) {
     e.preventDefault();
     e.stopPropagation();
     activeDividerDragHandle = type;
-    document.addEventListener('mousemove', handleDividerMouseMove);
+    if (dividerSliderWrapper) cachedDividerRect = dividerSliderWrapper.getBoundingClientRect();
+    document.addEventListener('mousemove', handleDividerMouseMove, { passive: true });
     document.addEventListener('mouseup', handleDividerMouseUp);
   }
 }
@@ -348,27 +356,37 @@ if (endHandleEl) endHandleEl.addEventListener('mousedown', handleDividerMouseDow
 
 export function handleDividerMouseMove(e) {
   if (!activeDividerDragHandle || dividerDuration <= 0) return;
-  
-  const rect = dividerSliderWrapper.getBoundingClientRect();
-  const { pct, timeVal } = pointerToTime(e.clientX, rect, dividerDuration);
-  
-  dividerSliderPlayhead.style.left = `${pct * 100}%`;
-  dividerLabelCurrent.textContent = secondsToHHMMSSWithMs(timeVal);
-  
-  if (activeDividerDragHandle === 'start') {
-    dividerStartVal = Math.min(timeVal, dividerEndVal);
-    dividerStartInput.value = secondsToHHMMSSWithMs(dividerStartVal);
-    seekDividerVideoPlayer(dividerStartVal);
-  } else if (activeDividerDragHandle === 'end') {
-    dividerEndVal = Math.max(timeVal, dividerStartVal);
-    dividerEndInput.value = secondsToHHMMSSWithMs(dividerEndVal);
-    seekDividerVideoPlayer(dividerEndVal);
-  }
-  updateDividerSliderUI();
+  if (!cachedDividerRect && dividerSliderWrapper) cachedDividerRect = dividerSliderWrapper.getBoundingClientRect();
+  if (!cachedDividerRect) return;
+
+  const clientX = e.clientX;
+  if (pendingDividerDragRaf) return;
+  pendingDividerDragRaf = true;
+  requestAnimationFrame(() => {
+    pendingDividerDragRaf = false;
+    if (!activeDividerDragHandle || !cachedDividerRect) return;
+
+    const { pct, timeVal } = pointerToTime(clientX, cachedDividerRect, dividerDuration);
+
+    dividerSliderPlayhead.style.left = `${pct * 100}%`;
+    dividerLabelCurrent.textContent = secondsToHHMMSSWithMs(timeVal);
+
+    if (activeDividerDragHandle === 'start') {
+      dividerStartVal = Math.min(timeVal, dividerEndVal);
+      dividerStartInput.value = secondsToHHMMSSWithMs(dividerStartVal);
+      seekDividerVideoPlayer(dividerStartVal);
+    } else if (activeDividerDragHandle === 'end') {
+      dividerEndVal = Math.max(timeVal, dividerStartVal);
+      dividerEndInput.value = secondsToHHMMSSWithMs(dividerEndVal);
+      seekDividerVideoPlayer(dividerEndVal);
+    }
+    updateDividerSliderUI();
+  });
 }
 
 export function handleDividerMouseUp() {
   activeDividerDragHandle = null;
+  cachedDividerRect = null;
   document.removeEventListener('mousemove', handleDividerMouseMove);
   document.removeEventListener('mouseup', handleDividerMouseUp);
 }
@@ -376,25 +394,38 @@ export function handleDividerMouseUp() {
 // Click and drag timeline track to seek and scrub
 export function handlePlayheadScrub(e) {
   if (dividerDuration <= 0 || !dividerSliderWrapper) return;
-  const rect = dividerSliderWrapper.getBoundingClientRect();
+  if (!cachedDividerRect) cachedDividerRect = dividerSliderWrapper.getBoundingClientRect();
+  const rect = cachedDividerRect;
   const clickX = e.clientX - rect.left;
-  const pct = Math.max(0, Math.min(1, clickX / rect.width));
+  const pct = Math.max(0, Math.min(1, clickX / (rect.width || 1)));
   const timeVal = pct * dividerDuration;
-  
+
   seekDividerVideoPlayer(timeVal);
-  
+
   dividerSliderPlayhead.style.left = `${pct * 100}%`;
   dividerLabelCurrent.textContent = secondsToHHMMSSWithMs(timeVal);
 }
 
 export function handlePlayheadMouseMove(e) {
-  if (isScrubbingPlayhead) {
-    handlePlayheadScrub(e);
-  }
+  if (!isScrubbingPlayhead || dividerDuration <= 0) return;
+  const clientX = e.clientX;
+  if (pendingDividerScrubRaf) return;
+  pendingDividerScrubRaf = true;
+  requestAnimationFrame(() => {
+    pendingDividerScrubRaf = false;
+    if (!isScrubbingPlayhead || !cachedDividerRect) return;
+    const clickX = clientX - cachedDividerRect.left;
+    const pct = Math.max(0, Math.min(1, clickX / (cachedDividerRect.width || 1)));
+    const timeVal = pct * dividerDuration;
+    seekDividerVideoPlayer(timeVal);
+    dividerSliderPlayhead.style.left = `${pct * 100}%`;
+    dividerLabelCurrent.textContent = secondsToHHMMSSWithMs(timeVal);
+  });
 }
 
 export function handlePlayheadMouseUp() {
   isScrubbingPlayhead = false;
+  cachedDividerRect = null;
   document.removeEventListener('mousemove', handlePlayheadMouseMove);
   document.removeEventListener('mouseup', handlePlayheadMouseUp);
 }
@@ -406,9 +437,10 @@ if (dividerSliderWrapper) {
     if (e.target === startHandle || e.target === endHandle) return;
     
     e.preventDefault();
+    cachedDividerRect = dividerSliderWrapper.getBoundingClientRect();
     isScrubbingPlayhead = true;
     handlePlayheadScrub(e);
-    document.addEventListener('mousemove', handlePlayheadMouseMove);
+    document.addEventListener('mousemove', handlePlayheadMouseMove, { passive: true });
     document.addEventListener('mouseup', handlePlayheadMouseUp);
   });
 }

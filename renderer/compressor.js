@@ -85,6 +85,11 @@ const state = {
   scrub: false,
   dragHandle: null,
   timelineRect: null,
+  dragRafId: 0,
+  scrubRafId: 0,
+  cropRafId: 0,
+  initPromise: null,
+  initialized: false,
   previewing: false,
   estimate: null,
   estimateToken: 0,
@@ -276,7 +281,10 @@ function encoderLabel(name) {
     libx265: 'x265 (software)',
     libsvtav1: 'SVT-AV1 (software)',
     libaom: 'libaom (software)',
+    'libaom-av1': 'libaom (software)',
     libvpx_vp9: 'libvpx (software)',
+    'libvpx-vp9': 'libvpx (software)',
+    vp9_qsv: 'Intel Quick Sync',
     h264_nvenc: 'NVIDIA NVENC',
     hevc_nvenc: 'NVIDIA NVENC',
     av1_nvenc: 'NVIDIA NVENC',
@@ -358,15 +366,15 @@ function setScreen(screen) {
 // ---------- options / control plumbing ----------
 
 function mergeOptions(base, patch) {
-  const merged = JSON.parse(JSON.stringify(base));
+  const merged = structuredClone(base);
   if (!patch || typeof patch !== 'object') return merged;
   for (const key of Object.keys(patch)) {
     const value = patch[key];
     if (value === undefined) continue;
     if (value && typeof value === 'object' && !Array.isArray(value) && merged[key] && typeof merged[key] === 'object') {
-      merged[key] = { ...merged[key], ...JSON.parse(JSON.stringify(value)) };
+      merged[key] = { ...merged[key], ...structuredClone(value) };
     } else {
-      merged[key] = JSON.parse(JSON.stringify(value));
+      merged[key] = structuredClone(value);
     }
   }
   return merged;
@@ -400,7 +408,7 @@ function selectedRotateButton(deg) {
 }
 
 function readOptions() {
-  const options = JSON.parse(JSON.stringify(DEFAULTS));
+  const options = structuredClone(DEFAULTS);
   const mode = state.mode;
   const crop = readCropValues();
   const duration = state.duration || 0;
@@ -448,7 +456,7 @@ function readOptions() {
     channels: ui.audioChannels?.value === '2' ? 2 : ui.audioChannels?.value === '1' ? 1 : 'source',
     trackIndex: ui.audioTrack?.value && ui.audioTrack.value !== 'auto' ? toInt(ui.audioTrack.value, 0) : null,
     normalize: !!ui.normalize?.checked,
-    volumeDb: clamp(toFloat(ui.volumeDb?.value, 0), -20, 20)
+    volumeDb: clamp(toFloat(ui.volumeDb?.value, 0), -30, 30)
   };
 
   const burnKind = ui.subsBurn?.value || 'none';
@@ -563,9 +571,20 @@ function applyOptions(options) {
 
 function applyPreset(preset) {
   if (!preset || !preset.options) return;
+  const current = readOptions();
   state.presetId = preset.id || null;
   state.presetModified = false;
-  applyOptions(mergeOptions(DEFAULTS, preset.options));
+  const merged = mergeOptions(DEFAULTS, preset.options);
+  if (current.output && current.output.dir) {
+    merged.output = { ...(merged.output || {}), dir: current.output.dir };
+  }
+  if (current.crop && !preset.options.crop) {
+    merged.crop = current.crop;
+  }
+  if (current.audio && current.audio.trackIndex != null && (!preset.options.audio || preset.options.audio.trackIndex == null)) {
+    merged.audio = { ...(merged.audio || {}), trackIndex: current.audio.trackIndex };
+  }
+  applyOptions(merged);
   if (ui.presetStatus) ui.presetStatus.hidden = true;
   renderPresetChips();
   persistOptionsSoon();
@@ -723,7 +742,7 @@ function refreshSummaries() {
 
   if (ui.outputNote) {
     const container = (mode === 'remux' ? ui.remuxContainer?.value : ui.container?.value) || 'mp4';
-    const suffix = ui.suffix?.value || ' (compressed)';
+    const suffix = ui.suffix?.value != null ? ui.suffix.value : ' (compressed)';
     const base = state.probe && state.probe.filename
       ? state.probe.filename.replace(/\.([a-z0-9]+)$/i, '')
       : 'name';
@@ -772,7 +791,9 @@ function refreshSummaries() {
 
 const CONTROL_SELECTOR = 'select, input, button';
 
+let cachedSectionControls = null;
 function sectionControls() {
+  if (cachedSectionControls) return cachedSectionControls;
   const ids = [
     'compress-section-video-panel',
     'compress-section-picture-panel',
@@ -786,7 +807,8 @@ function sectionControls() {
     if (!panel) continue;
     panel.querySelectorAll(CONTROL_SELECTOR).forEach((c) => out.push(c));
   }
-  return out;
+  cachedSectionControls = out;
+  return cachedSectionControls;
 }
 
 function baseTitle(control) {
@@ -833,9 +855,8 @@ function refreshAvailability() {
   }
 
   if (!remux && caps) {
-    const list = capsFor(ui.codec?.value || 'h264');
-    if (Array.isArray(list) && list.length === 0 && ui.codec && !ui.codec.disabled) {
-      disableControl(ui.codec, `${CODEC_LABELS[ui.codec.value] || 'This codec'} is not available in the bundled FFmpeg.`);
+    if (!hasAnyEncoder(caps) && ui.codec && !ui.codec.disabled) {
+      disableControl(ui.codec, 'No supported video encoders were found in the bundled FFmpeg.');
     }
     const features = caps.features || {};
     if (ui.audioCodec) {
@@ -862,16 +883,34 @@ function refreshAvailability() {
     }
   }
 
+  if (!remux) {
+    const audioMode = ui.audioMode?.value || 'encode';
+    if (audioMode === 'none' || audioMode === 'copy') {
+      const reason = audioMode === 'none' ? 'Audio is disabled.' : 'Audio streams are copied as-is.';
+      for (const control of [ui.audioCodec, ui.audioBitrate, ui.audioChannels, ui.normalize, ui.volumeDb]) {
+        if (control && !control.disabled) disableControl(control, reason);
+      }
+    }
+    if (audioMode === 'none' && ui.audioTrack && !ui.audioTrack.disabled) {
+      disableControl(ui.audioTrack, 'Audio is disabled.');
+    }
+  }
+
   const probe = state.probe;
   const audioTracks = probe ? (probe.audioTracks || []).length : 0;
   const subTracks = probe ? (probe.subtitleTracks || []).length : 0;
   if (ui.audioTrack && !remux) {
     if (!audioTracks) disableControl(ui.audioTrack, 'This file has no audio tracks.');
-    else ui.audioTrack.disabled = false;
+    else if ((ui.audioMode?.value || 'encode') !== 'none') ui.audioTrack.disabled = false;
   }
+  const subsBurn = ui.subsBurn?.value || 'none';
   if (ui.subsTrack && !remux) {
     if (!subTracks) disableControl(ui.subsTrack, 'This file has no subtitle tracks.');
+    else if (subsBurn !== 'track') disableControl(ui.subsTrack, 'Select "Burn in track" to pick a subtitle track.');
     else ui.subsTrack.disabled = false;
+  }
+  if (ui.subsFileBtn && !remux && subsBurn !== 'file' && !ui.subsFileBtn.disabled) {
+    disableControl(ui.subsFileBtn, 'Select "Burn in external file" to pick a subtitle file.');
   }
   if (ui.subsKeep) {
     if (!subTracks) disableControl(ui.subsKeep, 'This file has no subtitle tracks to keep.');
@@ -1243,7 +1282,7 @@ function updatePlayhead(time) {
   if (ui.labelCurrent) ui.labelCurrent.textContent = secondsToHHMMSSWithMs(time || 0);
 }
 
-function applyTrimValues(start, end, { seekTo = null } = {}) {
+function applyTrimValues(start, end, { seekTo = null, skipSave = false } = {}) {
   const duration = state.duration || Math.max(end, start);
   let s = clamp(toFloat(start, 0), 0, duration);
   let e = clamp(toFloat(end, duration), 0, duration);
@@ -1255,13 +1294,15 @@ function applyTrimValues(start, end, { seekTo = null } = {}) {
   state.trimEnd = e;
   syncTimeline();
   if (seekTo != null) seek(seekTo === 'end' ? e : s);
-  markModified();
-  scheduleEstimate();
-  persistOptionsSoon();
+  if (!skipSave) {
+    markModified();
+    scheduleEstimate();
+    persistOptionsSoon();
+  }
 }
 
 function handleTimelinePointer(event) {
-  const rect = ui.timeline ? ui.timeline.getBoundingClientRect() : null;
+  const rect = state.timelineRect || (ui.timeline ? ui.timeline.getBoundingClientRect() : null);
   if (!rect || !state.duration) return { pct: 0, timeVal: 0 };
   return pointerToTime(event.clientX, rect, state.duration);
 }
@@ -1280,18 +1321,30 @@ function beginDrag(kind) {
 function onDragMove(event) {
   if (!state.dragHandle || !state.timelineRect || !state.duration) return;
   const { timeVal } = handleTimelinePointer(event);
-  if (state.dragHandle === 'start') {
-    applyTrimValues(Math.min(timeVal, state.trimEnd), state.trimEnd, { seekTo: 'start' });
-  } else if (state.dragHandle === 'end') {
-    applyTrimValues(state.trimStart, Math.max(timeVal, state.trimStart), { seekTo: 'end' });
-  }
+  if (state.dragRafId) cancelAnimationFrame(state.dragRafId);
+  state.dragRafId = requestAnimationFrame(() => {
+    state.dragRafId = 0;
+    if (!state.dragHandle) return;
+    if (state.dragHandle === 'start') {
+      applyTrimValues(Math.min(timeVal, state.trimEnd), state.trimEnd, { seekTo: 'start', skipSave: true });
+    } else if (state.dragHandle === 'end') {
+      applyTrimValues(state.trimStart, Math.max(timeVal, state.trimStart), { seekTo: 'end', skipSave: true });
+    }
+  });
 }
 
 function endDrag() {
+  if (state.dragRafId) {
+    cancelAnimationFrame(state.dragRafId);
+    state.dragRafId = 0;
+  }
   state.dragHandle = null;
   state.timelineRect = null;
   document.removeEventListener('mousemove', onDragMove);
   document.removeEventListener('mouseup', endDrag);
+  markModified();
+  scheduleEstimate();
+  persistOptionsSoon();
 }
 
 function beginScrub(event) {
@@ -1309,10 +1362,18 @@ function beginScrub(event) {
 function onScrubMove(event) {
   if (!state.scrub || !state.timelineRect) return;
   const { timeVal } = handleTimelinePointer(event);
-  seek(timeVal);
+  if (state.scrubRafId) cancelAnimationFrame(state.scrubRafId);
+  state.scrubRafId = requestAnimationFrame(() => {
+    state.scrubRafId = 0;
+    if (state.scrub) seek(timeVal);
+  });
 }
 
 function endScrub() {
+  if (state.scrubRafId) {
+    cancelAnimationFrame(state.scrubRafId);
+    state.scrubRafId = 0;
+  }
   state.scrub = false;
   state.timelineRect = null;
   document.removeEventListener('mousemove', onScrubMove);
@@ -1343,6 +1404,7 @@ async function runEstimate() {
 }
 
 function renderEstimate(estimate, options, error) {
+  const eff = (estimate && estimate.resolvedOptions) || options;
   const inputSize = state.probe ? state.probe.size : 0;
   if (ui.estimateBefore) ui.estimateBefore.textContent = formatBytes(inputSize);
   if (ui.estimateAfter) ui.estimateAfter.textContent = '—';
@@ -1364,11 +1426,17 @@ function renderEstimate(estimate, options, error) {
   }
 
   if (ui.estimateEncoder) {
-    const name = estimate && estimate.encoder ? estimate.encoder : autoEncoderFor(options.codec);
-    const gpu = isGpuEncoder(name);
-    ui.estimateEncoder.textContent = name ? (gpu ? 'GPU' : 'CPU') : 'CPU';
-    ui.estimateEncoder.classList.toggle('is-gpu', gpu);
-    ui.estimateEncoder.title = name ? encoderLabel(name) : 'Encoder is resolved when the job starts';
+    if (eff.mode === 'remux') {
+      ui.estimateEncoder.textContent = 'Copy';
+      ui.estimateEncoder.classList.remove('is-gpu');
+      ui.estimateEncoder.title = 'Streams copied without re-encoding';
+    } else {
+      const name = estimate && estimate.encoder ? estimate.encoder : autoEncoderFor(eff.codec);
+      const gpu = isGpuEncoder(name);
+      ui.estimateEncoder.textContent = name ? (gpu ? 'GPU' : 'CPU') : 'CPU';
+      ui.estimateEncoder.classList.toggle('is-gpu', gpu);
+      ui.estimateEncoder.title = name ? encoderLabel(name) : 'Encoder is resolved when the job starts';
+    }
   }
 
   if (ui.estimateResolution) {
@@ -1380,10 +1448,11 @@ function renderEstimate(estimate, options, error) {
   }
 
   if (ui.estimateAudio) {
-    if (options.audio.mode === 'none') ui.estimateAudio.textContent = 'No audio';
-    else if (options.audio.mode === 'copy') ui.estimateAudio.textContent = 'Audio copied';
+    const audio = eff.audio || options.audio;
+    if (audio.mode === 'none') ui.estimateAudio.textContent = 'No audio';
+    else if (audio.mode === 'copy') ui.estimateAudio.textContent = 'Audio copied';
     else {
-      ui.estimateAudio.textContent = `${AUDIO_CODEC_LABELS[options.audio.codec] || 'AAC'} ${options.audio.bitrateKbps} kbps`;
+      ui.estimateAudio.textContent = `${AUDIO_CODEC_LABELS[audio.codec] || 'AAC'} ${audio.bitrateKbps} kbps`;
     }
   }
 
@@ -1399,7 +1468,7 @@ function renderEstimate(estimate, options, error) {
 
   const bytes = estimate.estimatedBytes;
   // A size target is a ceiling, not a guess: say "Under 10 MB" in the units the user picked.
-  const targetMB = estimate.estimateKind === 'exact-target' && !options.targetSizePercent && Number.isFinite(options.targetSizeMB)
+  const targetMB = estimate.estimateKind === 'exact-target' && options.mode === 'size' && state.sizeMode === 'mb' && !options.targetSizePercent && Number.isFinite(options.targetSizeMB)
     ? options.targetSizeMB
     : null;
   if (ui.estimateSize) {
@@ -1608,6 +1677,7 @@ async function detectCrop() {
       if (ui.cropLeft) ui.cropLeft.value = String(clamp(toInt(result.left, 0), 0, maxW - 2));
       if (ui.cropRight) ui.cropRight.value = String(clamp(toInt(result.right, 0), 0, maxW - 2));
       layoutCropOverlay();
+      refreshAvailability();
       refreshSummaries();
       markModified();
       scheduleEstimate();
@@ -1616,6 +1686,7 @@ async function detectCrop() {
       showNotice(any ? 'Black bars detected and filled in.' : 'No black bars found.', any ? 'ok' : 'info');
     }
   } catch (err) {
+    if (token !== state.loadToken) return;
     showNotice(`Crop detection failed: ${err.message}`, 'error');
   } finally {
     if (btn) {
@@ -1734,7 +1805,7 @@ async function loadFile(filePath, { enqueueRest = [] } = {}) {
     if (!probe || typeof probe !== 'object') throw new Error('No metadata returned for this file');
     if (!hasAnyEncoder(state.capabilities)) loadCapabilities({ refresh: true });
     // Audio-only, corrupt or renamed non-video files have nothing to compress here.
-    if (!probe.hasVideo || !(probe.duration > 0)) {
+    if (!probe.hasVideo || (probe.duration != null && probe.duration < 0)) {
       throw new Error(probe.audioTracks && probe.audioTracks.length && !probe.hasVideo
         ? 'This is an audio-only file. The Compress tab works on videos.'
         : "This file isn't a readable video (no video stream was found).");
@@ -1802,6 +1873,11 @@ function resetPerFileControls() {
   if (ui.flipV) ui.flipV.checked = false;
   if (ui.audioTrack) ui.audioTrack.value = 'auto';
   if (ui.subsTrack) ui.subsTrack.value = 'auto';
+  if (ui.subsBurn) ui.subsBurn.value = 'none';
+  state.subsFilePath = '';
+  if (ui.subsFile) ui.subsFile.textContent = 'No file chosen';
+  if (ui.subsFileRow) ui.subsFileRow.hidden = true;
+  state.estimate = null;
 }
 
 function clearPendingHint() {
@@ -1847,6 +1923,7 @@ function closeFile() {
 async function openFiles(paths, { presetId = null } = {}) {
   const list = (Array.isArray(paths) ? paths : [paths]).filter(Boolean);
   if (!list.length) return;
+  await ensureCompressInitialized();
   if (presetId) {
     await loadPresets();
     const all = [...(state.presets.builtIn || []), ...(state.presets.custom || [])];
@@ -1862,6 +1939,9 @@ async function openFiles(paths, { presetId = null } = {}) {
   }
   const [first, ...rest] = list;
   await loadFile(first, { enqueueRest: rest });
+  if (!state.activePath && rest.length) {
+    await enqueuePaths(rest, 'batch');
+  }
 }
 
 // ---------- enqueue ----------
@@ -1945,7 +2025,7 @@ function playheadSeconds() {
   if (!ui.video) return 0;
   let t = currentTimeSafe(0);
   if (t < state.trimStart) t = state.trimStart;
-  if (state.trimEnd > 0 && t > state.trimEnd) t = state.trimStart;
+  if (state.trimEnd > state.trimStart && t >= state.trimEnd - 0.5) t = state.trimStart;
   return t;
 }
 
@@ -1997,6 +2077,8 @@ async function startPreview() {
       label: `${Math.round(result.duration || duration)} s preview`,
       originalPath: sourcePath,
       compressedPath: result.previewPath,
+      originalSize: state.probe ? state.probe.size : null,
+      compressedSize: result.sampleBytes != null ? result.sampleBytes : null,
       startSeconds: result.sourceStart != null ? result.sourceStart : start,
       duration: result.duration != null ? result.duration : duration,
       speedFactor: options.mode === 'remux' ? 1 : (Number(options.speedFactor) || 1)
@@ -2172,7 +2254,18 @@ function wireVideo() {
   ui.video.addEventListener('pause', () => {
     if (ui.playhead) ui.playhead.style.opacity = '1';
   });
-  window.addEventListener('resize', () => layoutCropOverlay());
+  if (ui.playerWrap && typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(() => {
+      if (state.cropRafId) cancelAnimationFrame(state.cropRafId);
+      state.cropRafId = requestAnimationFrame(() => {
+        state.cropRafId = 0;
+        layoutCropOverlay();
+      });
+    });
+    ro.observe(ui.playerWrap);
+  } else {
+    window.addEventListener('resize', () => layoutCropOverlay());
+  }
 }
 
 // ---------- wiring ----------
@@ -2245,12 +2338,11 @@ function wireControls() {
       state.sizeMode = 'mb';
       state.percentVal = null;
       state.customSize = mb === 'custom';
-      if (mb === 'custom') {
-        if (ui.sizeCustom) ui.sizeCustom.focus();
-      } else if (ui.sizeCustom) {
+      if (mb !== 'custom' && ui.sizeCustom) {
         ui.sizeCustom.value = mb;
       }
       refreshGoalUI();
+      if (mb === 'custom' && ui.sizeCustom) ui.sizeCustom.focus();
       markModified();
       scheduleEstimate();
       persistOptionsSoon();
@@ -2351,12 +2443,39 @@ function wireControls() {
 
 function wireBus() {
   compressBus.on('open-files', async ({ paths, presetId }) => {
+    await ensureCompressInitialized();
     await loadPresets();
     await openFiles(paths || [], { presetId: presetId || null });
   });
   compressBus.on('presets-changed', async () => {
     await loadPresets();
   });
+  if (typeof api().onCompressPresetsUpdate === 'function') {
+    api().onCompressPresetsUpdate(() => {
+      if (state.initialized) loadPresets();
+    });
+  }
+}
+
+async function ensureCompressInitialized() {
+  if (state.initialized) return;
+  if (state.initPromise) return state.initPromise;
+  state.initPromise = (async () => {
+    await Promise.all([loadPresets(), loadCapabilities()]);
+    await restoreOptions();
+    state.initialized = true;
+    renderPresetChips();
+    renderHintChips();
+    applySectionState();
+    refreshGoalUI();
+    refreshSummaries();
+    refreshAvailability();
+    if (!state.probe) setScreen('empty');
+  })().catch((err) => {
+    state.initPromise = null;
+    console.error('[compress] lazy init failed:', err);
+  });
+  return state.initPromise;
 }
 
 async function init() {
@@ -2369,19 +2488,20 @@ async function init() {
   wireControls();
   wireBus();
   document.addEventListener('keydown', onKeyDown);
+  document.addEventListener('tab-activated', (event) => {
+    if (event.detail && event.detail.tabId === 'compress-tab') {
+      ensureCompressInitialized();
+    }
+  });
   renderHintChips();
   renderPresetChips();
-  refreshGoalUI();
-  refreshSummaries();
-  await Promise.all([loadPresets(), loadCapabilities()]);
-  await restoreOptions();
-  renderPresetChips();
-  renderHintChips();
-  applySectionState();
   refreshGoalUI();
   refreshSummaries();
   refreshAvailability();
   if (!state.probe) setScreen('empty');
+  if (ui.tab.classList.contains('active')) {
+    await ensureCompressInitialized();
+  }
 }
 
 init().catch((err) => {

@@ -13,6 +13,7 @@ let isGifPreviewing = false;
 let activeGifDragHandle = null;
 let isScrubbingGifPlayhead = false;
 let gifLastTargetSeekTime = null;
+let gifLoadToken = 0;
 
 // Elements
 const gifImportZone = document.getElementById('gif-import-zone');
@@ -127,6 +128,7 @@ if (btnGifReset) {
 
 // Probing and importing video file
 export async function loadGifSource(filePath) {
+  const token = ++gifLoadToken;
   if (gifImportZone) gifImportZone.style.display = 'none';
   if (gifLoading) gifLoading.style.display = 'flex';
   if (gifWorkspace) gifWorkspace.style.display = 'none';
@@ -137,6 +139,7 @@ export async function loadGifSource(filePath) {
   try {
     gifSourcePath = filePath;
     const meta = await window.electronAPI.probeLocalVideo(filePath);
+    if (token !== gifLoadToken) return;
     
     gifDuration = meta.duration;
     gifStartVal = 0;
@@ -152,6 +155,7 @@ export async function loadGifSource(filePath) {
     if (gifEndInput) gifEndInput.value = secondsToHHMMSSWithMs(meta.duration);
     
     const fileUrl = await window.electronAPI.getFileUrl(filePath);
+    if (token !== gifLoadToken) return;
     if (gifVideoPlayer) {
       gifVideoPlayer.src = fileUrl;
       gifVideoPlayer.load();
@@ -170,7 +174,10 @@ export async function loadGifSource(filePath) {
   } catch (err) {
     if (gifLoading) gifLoading.style.display = 'none';
     if (gifImportZone) gifImportZone.style.display = 'flex';
-    alert('Failed to load local video file:\n' + err.message);
+    if (gifErrorZone) {
+      gifErrorZone.style.display = 'block';
+      if (gifErrorMsg) gifErrorMsg.textContent = `Failed to load local video file: ${err.message}`;
+    }
   }
 }
 
@@ -436,13 +443,19 @@ if (btnGifConvert) {
     
     // Front-end state validation
     if (endSec <= startSec) {
-      alert('Validation Error: End time must be greater than start time.');
+      if (gifErrorZone) {
+        gifErrorZone.style.display = 'block';
+        if (gifErrorMsg) gifErrorMsg.textContent = 'End time must be greater than start time.';
+      }
       return;
     }
     
     const cropDuration = endSec - startSec;
     if (cropDuration > 60) {
-      alert('Validation Error: The selected clip is ' + cropDuration.toFixed(1) + 's long. Maximum GIF duration is limited to 60 seconds to avoid system memory overhead.');
+      if (gifErrorZone) {
+        gifErrorZone.style.display = 'block';
+        if (gifErrorMsg) gifErrorMsg.textContent = `Selected clip is ${cropDuration.toFixed(1)}s long. Maximum GIF duration is 60 seconds.`;
+      }
       return;
     }
 

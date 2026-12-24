@@ -10,6 +10,8 @@ const ctx = require('./ctx');
 // Settings management variables
 let settings = {};
 let settingsFilePath = '';
+let settingsDirty = false;
+let writeChain = Promise.resolve();
 
 function initSettings() {
   settingsFilePath = path.join(app.getPath('userData'), 'settings.json');
@@ -69,6 +71,7 @@ function initSettings() {
     }
   } catch (err) {
     console.error('Failed to load settings:', err);
+    settingsDirty = true;
     // The next save writes the defaults over this file, so keep the unreadable one for recovery.
     try {
       fs.copyFileSync(settingsFilePath, `${settingsFilePath}.damaged`);
@@ -88,29 +91,44 @@ function writeSettingsFile() {
     fs.writeFileSync(settingsFilePath, data, 'utf8');
     try { fs.unlinkSync(sidePath); } catch (e) { /* never created */ }
   }
+  settingsDirty = false;
+}
+
+async function writeSettingsFileAsync() {
+  const data = JSON.stringify(settings, null, 2);
+  const sidePath = `${settingsFilePath}.tmp`;
+  try {
+    await fs.promises.writeFile(sidePath, data, 'utf8');
+    await fs.promises.rename(sidePath, settingsFilePath);
+  } catch (err) {
+    // The swap can be refused while a virus scanner holds the file; a plain write still saves.
+    await fs.promises.writeFile(settingsFilePath, data, 'utf8');
+    try { await fs.promises.unlink(sidePath); } catch (e) { /* never created */ }
+  }
+  settingsDirty = false;
 }
 
 let pendingSettingsTimer = null;
 
-async function flushSettingsToDisk() {
+function flushSettingsToDisk() {
   if (pendingSettingsTimer) {
     clearTimeout(pendingSettingsTimer);
     pendingSettingsTimer = null;
   }
-  if (!settingsFilePath) return;
-  try {
-    writeSettingsFile();
-  } catch (err) {
+  if (!settingsFilePath || !settingsDirty) return writeChain;
+  writeChain = writeChain.then(() => writeSettingsFileAsync()).catch((err) => {
     console.error('Failed to write settings to disk:', err);
-  }
+  });
+  return writeChain;
 }
 
 function flushSettingsSync() {
+  const hadTimer = !!pendingSettingsTimer;
   if (pendingSettingsTimer) {
     clearTimeout(pendingSettingsTimer);
     pendingSettingsTimer = null;
   }
-  if (!settingsFilePath) return;
+  if (!settingsFilePath || (!settingsDirty && !hadTimer)) return;
   try {
     writeSettingsFile();
   } catch (err) {
@@ -121,6 +139,7 @@ function flushSettingsSync() {
 function saveSettingsInternal(newSettings) {
   try {
     Object.assign(settings, newSettings);
+    settingsDirty = true;
     if (pendingSettingsTimer) {
       clearTimeout(pendingSettingsTimer);
     }
@@ -151,10 +170,22 @@ ipcMain.handle('save-settings', async (_event, newSettings) => {
 
 
 ctx.settings = settings;
-ctx.settingsFilePath = settingsFilePath;
+Object.defineProperty(ctx, 'settingsFilePath', {
+  get() { return settingsFilePath; },
+  enumerable: true,
+  configurable: true
+});
 ctx.initSettings = initSettings;
 ctx.pendingSettingsTimer = pendingSettingsTimer;
 ctx.flushSettingsToDisk = flushSettingsToDisk;
 ctx.flushSettingsSync = flushSettingsSync;
 ctx.saveSettingsInternal = saveSettingsInternal;
-module.exports = { settings, settingsFilePath, initSettings, pendingSettingsTimer, flushSettingsToDisk, flushSettingsSync, saveSettingsInternal };
+module.exports = {
+  settings,
+  get settingsFilePath() { return settingsFilePath; },
+  initSettings,
+  pendingSettingsTimer,
+  flushSettingsToDisk,
+  flushSettingsSync,
+  saveSettingsInternal
+};

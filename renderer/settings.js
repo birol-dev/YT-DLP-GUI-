@@ -1283,8 +1283,23 @@ export async function initSettingsUI() {
     document.getElementById('settings-cookies-file-path').value = state.currentSettings.cookiesFile || '';
     updateCookiesSettingsVisibility();
     document.getElementById('settings-ytdlp-channel').value = state.currentSettings.ytDlpChannel || 'master';
-    refreshYtDlpChannelInfo();
-    refreshFfmpegInfo();
+    const settingsTabEl = document.getElementById('settings-tab');
+    let settingsToolsLoaded = false;
+    const loadSettingsToolInfo = () => {
+      if (settingsToolsLoaded) return;
+      settingsToolsLoaded = true;
+      refreshYtDlpChannelInfo();
+      refreshFfmpegInfo();
+    };
+    if (settingsTabEl && settingsTabEl.classList.contains('active')) {
+      loadSettingsToolInfo();
+    } else {
+      document.addEventListener('tab-activated', (event) => {
+        if (event.detail && event.detail.tabId === 'settings-tab') {
+          loadSettingsToolInfo();
+        }
+      });
+    }
     const mfService = state.currentSettings.musicFinderService || 'acoustid';
     document.getElementById('settings-musicfinder-service').value = mfService;
     

@@ -7,7 +7,8 @@ import { escapeHtml, safeHttpUrl } from './html.js';
 // Browser Tab & Media Sniffer Logic
 // ==========================================
 
-let detectedMediaList = [];
+const detectedMediaList = [];
+const mediaMap = new Map();
 
 export function getPlaceholderBounds() {
   const placeholder = document.getElementById('browser-view-placeholder');
@@ -21,14 +22,27 @@ export function getPlaceholderBounds() {
   };
 }
 
-// Window resizing
-window.addEventListener('resize', () => {
-  const activeTab = document.querySelector('.nav-btn.active');
-  if (activeTab && activeTab.dataset.tab === 'browser-tab') {
-    const bounds = getPlaceholderBounds();
-    window.electronAPI.browserViewResize(bounds);
-  }
-});
+let resizeRafId = 0;
+function scheduleBrowserViewResize() {
+  if (resizeRafId) return;
+  resizeRafId = requestAnimationFrame(() => {
+    resizeRafId = 0;
+    const modal = document.getElementById('media-preview-modal');
+    if (modal && modal.classList.contains('active')) return;
+    const activeTab = document.querySelector('.nav-btn.active');
+    if (activeTab && activeTab.dataset.tab === 'browser-tab') {
+      window.electronAPI.browserViewResize(getPlaceholderBounds());
+    }
+  });
+}
+
+const browserPlaceholderEl = document.getElementById('browser-view-placeholder');
+if (browserPlaceholderEl && typeof ResizeObserver === 'function') {
+  const browserResizeObserver = new ResizeObserver(() => scheduleBrowserViewResize());
+  browserResizeObserver.observe(browserPlaceholderEl);
+} else {
+  window.addEventListener('resize', scheduleBrowserViewResize);
+}
 
 // Browser control elements
 const btnBrowserBack = document.getElementById('btn-browser-back');
@@ -82,14 +96,20 @@ if (browserAddressBar) {
   });
 }
 
+function clearSnifferMedia() {
+  detectedMediaList.length = 0;
+  mediaMap.clear();
+  if (snifferMediaList) snifferMediaList.textContent = '';
+  updateSnifferChrome();
+}
+
 // Listen to browser navigation changes to update address bar input value
 window.electronAPI.onBrowserNavigate((url) => {
   if (browserAddressBar) {
     browserAddressBar.value = url;
   }
   // Clear sniffed media on navigation to a new page
-  detectedMediaList = [];
-  updateSnifferUI();
+  clearSnifferMedia();
 });
 
 // Toggle Sniffer Sidebar
@@ -98,16 +118,7 @@ if (btnSnifferDetected) {
     if (snifferMediaSidebar) {
       const isVisible = snifferMediaSidebar.style.display === 'flex';
       snifferMediaSidebar.style.display = isVisible ? 'none' : 'flex';
-      
-      // Recalculate guest view bounds multiple times after sidebar toggles to account for layout layout reflow delays
-      const resizeFn = () => {
-        const bounds = getPlaceholderBounds();
-        window.electronAPI.browserViewResize(bounds);
-      };
-      resizeFn();
-      setTimeout(resizeFn, 50);
-      setTimeout(resizeFn, 150);
-      setTimeout(resizeFn, 300);
+      scheduleBrowserViewResize();
     }
   });
 }
@@ -115,8 +126,7 @@ if (btnSnifferDetected) {
 // Clear all detected media
 if (btnSnifferClear) {
   btnSnifferClear.addEventListener('click', () => {
-    detectedMediaList = [];
-    updateSnifferUI();
+    clearSnifferMedia();
     // Also reset the main-process dedupe cache, otherwise already-seen media would never be reported again
     window.electronAPI.browserViewControl('clear-detected-media');
   });
@@ -166,54 +176,49 @@ function buildSnifferBadgesHtml(media) {
         `;
 }
 
-export function updateSnifferUI() {
-  if (!snifferCount || !btnSnifferDetected || !snifferMediaList) return;
-  
+function updateSnifferChrome() {
+  if (!snifferCount || !btnSnifferDetected) return;
   const count = detectedMediaList.length;
   snifferCount.textContent = count;
-  
+
   if (count > 0) {
     btnSnifferDetected.style.display = 'inline-flex';
   } else {
     btnSnifferDetected.style.display = 'none';
-    if (snifferMediaSidebar) {
+    if (snifferMediaSidebar && snifferMediaSidebar.style.display !== 'none') {
       snifferMediaSidebar.style.display = 'none';
-      // Reset view boundaries
-      setTimeout(() => {
-        const bounds = getPlaceholderBounds();
-        window.electronAPI.browserViewResize(bounds);
-      }, 50);
+      scheduleBrowserViewResize();
     }
   }
-  
-  snifferMediaList.innerHTML = '';
-  
-  detectedMediaList.forEach((media, index) => {
-    const item = document.createElement('div');
-    item.className = 'sniffer-media-item';
-    item.dataset.mediaUrl = media.url;
-    
-    let iconSvg = '';
-    const isAudio = media.contentType && media.contentType.toLowerCase().startsWith('audio/');
-    if (isAudio) {
-      iconSvg = `<div class="sniffer-icon audio" style="color: hsl(var(--accent-cyan)); margin-right: 6px; display: flex; align-items: center;"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></div>`;
-    } else {
-      iconSvg = `<div class="sniffer-icon video" style="color: hsl(var(--primary)); margin-right: 6px; display: flex; align-items: center;"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect width="15" height="14" x="1" y="5" rx="2" ry="2"/></svg></div>`;
+}
+
+function getSnifferDisplayTitle(media) {
+  let displayTitle = media.title || 'Media Stream';
+  try {
+    const cleanUrl = media.url.split('?')[0].split('#')[0];
+    const filename = cleanUrl.substring(cleanUrl.lastIndexOf('/') + 1);
+    if (filename && filename.includes('.')) {
+      displayTitle = filename;
     }
-    
-    let displayTitle = media.title || 'Media Stream';
-    try {
-      const cleanUrl = media.url.split('?')[0].split('#')[0];
-      const filename = cleanUrl.substring(cleanUrl.lastIndexOf('/') + 1);
-      if (filename && filename.includes('.')) {
-        displayTitle = filename;
-      }
-    } catch (e) {}
+  } catch (e) {}
+  return displayTitle;
+}
 
-    const safeTitle = escapeHtml(displayTitle);
-    const safeUrl = escapeHtml(media.url);
+function createSnifferItemElement(media) {
+  const item = document.createElement('div');
+  item.className = 'sniffer-media-item';
+  item.dataset.mediaUrl = media.url;
 
-    item.innerHTML = `
+  const isAudio = media.contentType && media.contentType.toLowerCase().startsWith('audio/');
+  const iconSvg = isAudio
+    ? `<div class="sniffer-icon audio" style="color: hsl(var(--accent-cyan)); margin-right: 6px; display: flex; align-items: center;"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></div>`
+    : `<div class="sniffer-icon video" style="color: hsl(var(--primary)); margin-right: 6px; display: flex; align-items: center;"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect width="15" height="14" x="1" y="5" rx="2" ry="2"/></svg></div>`;
+
+  const displayTitle = getSnifferDisplayTitle(media);
+  const safeTitle = escapeHtml(displayTitle);
+  const safeUrl = escapeHtml(media.url);
+
+  item.innerHTML = `
       ${iconSvg}
       <div class="sniffer-media-info" style="flex: 1; min-width: 0;">
         <span class="sniffer-media-title" title="${safeTitle}" style="font-weight: 600; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.8rem;">${safeTitle}</span>
@@ -234,128 +239,142 @@ ${buildSnifferBadgesHtml(media)}
         </button>
       </div>
     `;
-    
-    const btnPreview = item.querySelector('.btn-preview');
-    const btnDl = item.querySelector('.btn-dl');
-    const btnCopy = item.querySelector('.btn-copy');
-    
-    if (btnPreview) {
-      btnPreview.addEventListener('click', () => {
-        playPreview(media.url, displayTitle, media);
-      });
-    }
 
-    if (btnDl) {
-      btnDl.addEventListener('click', () => {
-        const pageUrl = browserAddressBar ? browserAddressBar.value.trim() : '';
-        const domain = getUrlDomain(pageUrl);
-        
-        if (domain && (domain.includes('youtube.com') || domain.includes('youtu.be') || domain.includes('instagram.com'))) {
-          if (state.isDownloading) {
-            alert('A download is already in progress. Please wait for the current download to finish!');
-            appendLog('[⚠️ Warning] A download is already in progress. Concurrent downloads are disabled.', 'log-warn');
-            return;
-          }
-          
-          if (domain.includes('instagram.com')) {
-            hideDownloadCompleteCard('instagram');
-            startDownloadIndicator('Downloading Instagram video...', {
-              url: pageUrl,
-              type: 'ig-video',
-              badge: `INSTAGRAM • ${(state.currentSettings.videoFormat || 'mp4').toUpperCase()}`,
-              title: media.title || pageUrl
-            });
-            window.electronAPI.downloadInstagram({ url: pageUrl, format: 'video' });
-            const igBtn = document.querySelector('.nav-btn[data-tab="instagram-tab"]');
-            if (igBtn) igBtn.click();
-          } else {
-            hideDownloadCompleteCard('video');
-            const quality = state.currentSettings.defaultQuality || '1080';
-            startDownloadIndicator('Downloading video...', {
-              url: pageUrl,
-              type: 'video',
-              quality,
-              badge: `VIDEO • ${quality}P ${(state.currentSettings.videoFormat || 'mp4').toUpperCase()}`,
-              title: media.title || pageUrl
-            });
-            window.electronAPI.downloadVideo({ url: pageUrl, quality });
-            const downloadsBtn = document.querySelector('.nav-btn[data-tab="video-tab"]');
-            if (downloadsBtn) downloadsBtn.click();
-          }
+  const btnPreview = item.querySelector('.btn-preview');
+  const btnDl = item.querySelector('.btn-dl');
+  const btnCopy = item.querySelector('.btn-copy');
+
+  if (btnPreview) {
+    btnPreview.addEventListener('click', () => {
+      const latest = mediaMap.get(media.url)?.media || media;
+      playPreview(latest.url, getSnifferDisplayTitle(latest), latest);
+    });
+  }
+
+  if (btnDl) {
+    btnDl.addEventListener('click', () => {
+      const latest = mediaMap.get(media.url)?.media || media;
+      const pageUrl = browserAddressBar ? browserAddressBar.value.trim() : '';
+      const domain = getUrlDomain(pageUrl);
+
+      if (state.isDownloading) {
+        appendLog('[⚠️ Warning] A download is already in progress. Concurrent downloads are disabled.', 'log-warn');
+        btnDl.title = 'A download is already in progress';
+        return;
+      }
+
+      if (domain && (domain.includes('youtube.com') || domain.includes('youtu.be') || domain.includes('instagram.com'))) {
+        if (domain.includes('instagram.com')) {
+          hideDownloadCompleteCard('instagram');
+          startDownloadIndicator('Downloading Instagram video...', {
+            url: pageUrl,
+            type: 'ig-video',
+            badge: `INSTAGRAM • ${(state.currentSettings.videoFormat || 'mp4').toUpperCase()}`,
+            title: latest.title || pageUrl
+          });
+          window.electronAPI.downloadInstagram({ url: pageUrl, format: 'video' });
+          const igBtn = document.querySelector('.nav-btn[data-tab="instagram-tab"]');
+          if (igBtn) igBtn.click();
         } else {
-          if (state.isDownloading) {
-            alert('A download is already in progress. Please wait for the current download to finish!');
-            appendLog('[⚠️ Warning] A download is already in progress. Concurrent downloads are disabled.', 'log-warn');
-            return;
-          }
-
-          const isAudioStream = Boolean(media.contentType && media.contentType.toLowerCase().startsWith('audio/'));
-          const streamTarget = isAudioStream ? 'audio' : 'video';
-          hideDownloadCompleteCard(streamTarget);
-          startDownloadIndicator('Downloading media stream...', {
-            url: media.url,
-            type: isAudioStream ? 'stream-audio' : 'stream-video',
-            badge: isAudioStream ? 'STREAM • AUDIO' : 'STREAM • VIDEO',
-            title: media.title || media.url
+          hideDownloadCompleteCard('video');
+          const quality = state.currentSettings.defaultQuality || '1080';
+          startDownloadIndicator('Downloading video...', {
+            url: pageUrl,
+            type: 'video',
+            quality,
+            badge: `VIDEO • ${quality}P ${(state.currentSettings.videoFormat || 'mp4').toUpperCase()}`,
+            title: latest.title || pageUrl
           });
-          window.electronAPI.downloadMediaStream({
-            url: media.url,
-            title: media.title,
-            contentType: media.contentType,
-            pageUrl: media.pageUrl || (browserAddressBar ? browserAddressBar.value.trim() : '')
-          });
-          
-          const targetBtn = document.querySelector(`.nav-btn[data-tab="${isAudioStream ? 'audio-tab' : 'video-tab'}"]`);
-          if (targetBtn) targetBtn.click();
+          window.electronAPI.downloadVideo({ url: pageUrl, quality });
+          const downloadsBtn = document.querySelector('.nav-btn[data-tab="video-tab"]');
+          if (downloadsBtn) downloadsBtn.click();
         }
-      });
-    }
-    
-    if (btnCopy) {
-      btnCopy.addEventListener('click', () => {
-        navigator.clipboard.writeText(media.url).then(() => {
-          alert('Media URL copied to clipboard!');
-        }).catch(err => {
-          console.error('Failed to copy text:', err);
+      } else {
+        const isAudioStream = Boolean(latest.contentType && latest.contentType.toLowerCase().startsWith('audio/'));
+        const streamTarget = isAudioStream ? 'audio' : 'video';
+        hideDownloadCompleteCard(streamTarget);
+        startDownloadIndicator('Downloading media stream...', {
+          url: latest.url,
+          type: isAudioStream ? 'stream-audio' : 'stream-video',
+          badge: isAudioStream ? 'STREAM • AUDIO' : 'STREAM • VIDEO',
+          title: latest.title || latest.url
         });
+        window.electronAPI.downloadMediaStream({
+          url: latest.url,
+          title: latest.title,
+          contentType: latest.contentType,
+          pageUrl: latest.pageUrl || pageUrl
+        });
+
+        const targetBtn = document.querySelector(`.nav-btn[data-tab="${isAudioStream ? 'audio-tab' : 'video-tab'}"]`);
+        if (targetBtn) targetBtn.click();
+      }
+    });
+  }
+
+  if (btnCopy) {
+    btnCopy.addEventListener('click', () => {
+      navigator.clipboard.writeText(media.url).then(() => {
+        const prevTitle = btnCopy.title;
+        btnCopy.title = 'Copied!';
+        setTimeout(() => { btnCopy.title = prevTitle; }, 1500);
+      }).catch(err => {
+        console.error('Failed to copy text:', err);
       });
+    });
+  }
+
+  return item;
+}
+
+export function updateSnifferUI() {
+  if (!snifferCount || !btnSnifferDetected || !snifferMediaList) return;
+  updateSnifferChrome();
+
+  const frag = document.createDocumentFragment();
+  for (const media of detectedMediaList) {
+    let entry = mediaMap.get(media.url);
+    if (!entry) {
+      entry = { media, itemEl: createSnifferItemElement(media) };
+      mediaMap.set(media.url, entry);
     }
-    
-    snifferMediaList.appendChild(item);
-  });
+    frag.appendChild(entry.itemEl);
+  }
+  snifferMediaList.textContent = '';
+  snifferMediaList.appendChild(frag);
 }
 
 window.electronAPI.onMediaDetected((media) => {
   // Only ever surface plain http(s) media URLs
   if (!media || !safeHttpUrl(media.url)) return;
-  const exists = detectedMediaList.some(item => item.url === media.url);
-  if (!exists) {
-    detectedMediaList.unshift(media);
-    updateSnifferUI();
+  if (mediaMap.has(media.url)) return;
+  detectedMediaList.unshift(media);
+  const itemEl = createSnifferItemElement(media);
+  mediaMap.set(media.url, { media, itemEl });
+  if (snifferMediaList) {
+    snifferMediaList.prepend(itemEl);
   }
+  updateSnifferChrome();
 });
 
 window.electronAPI.onMediaProbed((probedData) => {
-  const index = detectedMediaList.findIndex(item => item.url === probedData.url);
-  if (index !== -1) {
-    detectedMediaList[index] = {
-      ...detectedMediaList[index],
-      width: probedData.width,
-      height: probedData.height,
-      duration: probedData.duration,
-      vcodec: probedData.vcodec,
-      fps: probedData.fps
-    };
-    
-    const existingItem = snifferMediaList?.querySelector(`[data-media-url="${CSS.escape(probedData.url)}"]`);
-    if (existingItem) {
-      const metaContainer = existingItem.querySelector('.sniffer-media-meta');
-      if (metaContainer) {
-        metaContainer.innerHTML = buildSnifferBadgesHtml(detectedMediaList[index]);
-        return;
-      }
-    }
-    updateSnifferUI();
+  const entry = mediaMap.get(probedData.url);
+  if (!entry) return;
+  const updated = {
+    ...entry.media,
+    width: probedData.width,
+    height: probedData.height,
+    duration: probedData.duration,
+    vcodec: probedData.vcodec,
+    fps: probedData.fps
+  };
+  entry.media = updated;
+  const idx = detectedMediaList.findIndex(item => item.url === probedData.url);
+  if (idx !== -1) detectedMediaList[idx] = updated;
+
+  const metaContainer = entry.itemEl?.querySelector('.sniffer-media-meta');
+  if (metaContainer) {
+    metaContainer.innerHTML = buildSnifferBadgesHtml(updated);
   }
 });
 
@@ -366,10 +385,10 @@ if (btnBrowserClear) {
     if (confirm("Clear the in-app browser's cache, cookies, and site data? You will be signed out of sites you logged in to here, and yt-dlp will lose those cookies. The app's own settings and history are not affected.")) {
       const success = await window.electronAPI.browserClearData();
       if (success) {
-        alert('Browser data cleared successfully!');
+        clearSnifferMedia();
         window.electronAPI.browserViewControl('reload');
       } else {
-        alert('Failed to clear browser data.');
+        appendLog('[Browser] Failed to clear browser data.', 'log-warn');
       }
     }
   });
@@ -377,6 +396,8 @@ if (btnBrowserClear) {
 
 // Media Preview Modal Player Logic
 let activeHls = null;
+let hlsLoadPromise = null;
+let previewGeneration = 0;
 const HLS_JS_VERSION = '1.7.4';
 const HLS_JS_URL = `https://cdn.jsdelivr.net/npm/hls.js@${HLS_JS_VERSION}/dist/hls.min.js`;
 const HLS_JS_INTEGRITY = 'sha384-p9vgU/7IYJWd3I4STrtqxqR/2cAQlhIX7D/HrTnIMEjjcUox165b7se7sxmm3zDg';
@@ -447,22 +468,24 @@ export function createMediaPreviewHlsLoader(Hls, pageUrl) {
 }
 
 export function loadHlsJs() {
-  return new Promise((resolve, reject) => {
-    if (window.Hls) {
-      resolve();
-      return;
-    }
+  if (window.Hls) return Promise.resolve();
+  if (hlsLoadPromise) return hlsLoadPromise;
+  hlsLoadPromise = new Promise((resolve, reject) => {
     const script = document.createElement('script');
     script.src = HLS_JS_URL;
     script.integrity = HLS_JS_INTEGRITY;
     script.crossOrigin = 'anonymous';
     script.onload = () => resolve();
-    script.onerror = () => reject(new Error('Failed to load hls.js from CDN'));
+    script.onerror = () => {
+      hlsLoadPromise = null;
+      reject(new Error('Failed to load hls.js from CDN'));
+    };
     document.head.appendChild(script);
   });
+  return hlsLoadPromise;
 }
 
-export async function playPreview(url, title, mediaMeta) {
+export async function playPreview(url, title, mediaMeta = {}) {
   const modal = document.getElementById('media-preview-modal');
   const video = document.getElementById('preview-video-player');
   const errorBox = document.getElementById('preview-player-error');
@@ -474,6 +497,9 @@ export async function playPreview(url, title, mediaMeta) {
   const metaCodec = document.getElementById('preview-meta-codec');
 
   if (!modal || !video) return;
+
+  const gen = ++previewGeneration;
+  const latestMeta = mediaMap.get(url)?.media || mediaMeta || {};
 
   // Clean up previous instances
   if (activeHls) {
@@ -487,21 +513,22 @@ export async function playPreview(url, title, mediaMeta) {
   metaUrl.textContent = url;
   metaUrl.title = url;
   
-  metaRes.textContent = (mediaMeta.width && mediaMeta.height) ? `${mediaMeta.width}x${mediaMeta.height}` : 'Unknown';
-  metaDuration.textContent = mediaMeta.duration ? secondsToHHMMSS(mediaMeta.duration) : 'Live / Adaptive';
-  metaCodec.textContent = (mediaMeta.vcodec && mediaMeta.vcodec !== 'Unknown') ? mediaMeta.vcodec : 'Unknown';
+  metaRes.textContent = (latestMeta.width && latestMeta.height) ? `${latestMeta.width}x${latestMeta.height}` : 'Unknown';
+  metaDuration.textContent = latestMeta.duration ? secondsToHHMMSS(latestMeta.duration) : 'Live / Adaptive';
+  metaCodec.textContent = (latestMeta.vcodec && latestMeta.vcodec !== 'Unknown') ? latestMeta.vcodec : 'Unknown';
 
   errorBox.style.display = 'none';
   modal.classList.add('active');
 
   window.electronAPI.browserViewHide();
 
-  const pageUrl = mediaMeta.pageUrl || (browserAddressBar ? browserAddressBar.value.trim() : '');
+  const pageUrl = latestMeta.pageUrl || (browserAddressBar ? browserAddressBar.value.trim() : '');
 
   const isHls = url.includes('.m3u8');
   if (isHls) {
     try {
       await loadHlsJs();
+      if (gen !== previewGeneration || !modal.classList.contains('active')) return;
       if (!window.Hls.isSupported()) {
         throw new Error('HLS is not supported in this browser environment');
       }
@@ -511,6 +538,7 @@ export async function playPreview(url, title, mediaMeta) {
       activeHls.loadSource(url);
       activeHls.attachMedia(video);
       activeHls.on(window.Hls.Events.ERROR, function (event, data) {
+        if (gen !== previewGeneration) return;
         if (data.fatal) {
           console.error('Fatal HLS error:', data);
           errorBox.style.display = 'flex';
@@ -518,12 +546,14 @@ export async function playPreview(url, title, mediaMeta) {
         }
       });
     } catch (err) {
+      if (gen !== previewGeneration) return;
       errorBox.style.display = 'flex';
       errorDetails.textContent = err.message;
     }
   } else {
     video.src = buildMediaPreviewSrc(url, pageUrl);
     video.onerror = () => {
+      if (gen !== previewGeneration) return;
       errorBox.style.display = 'flex';
       errorDetails.textContent = 'Standard HTML5 media playback failed. The URL might be forbidden or format unsupported.';
     };
@@ -535,6 +565,7 @@ const btnPreviewClose = document.getElementById('btn-preview-close');
 const mediaPreviewModal = document.getElementById('media-preview-modal');
 if (btnPreviewClose && mediaPreviewModal) {
   const closeFn = () => {
+    previewGeneration++;
     mediaPreviewModal.classList.remove('active');
     const video = document.getElementById('preview-video-player');
     if (video) {

@@ -7,7 +7,8 @@
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="styles/compress.css">
   <link rel="stylesheet" href="styles/compress-queue.css">
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+  <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet"></noscript>
 </head>
 <body>
   <div class="app-container">
@@ -133,7 +134,7 @@
             </div>
             <div class="download-complete-body">
               <div id="video-complete-thumb-wrap" class="download-complete-thumb-wrap" title="Drag to import file">
-                <img id="video-complete-thumb" class="download-complete-thumb-img" src="" alt="Thumbnail" style="display: none;">
+                <img id="video-complete-thumb" class="download-complete-thumb-img" alt="Thumbnail" style="display: none;">
                 <div id="video-complete-icon" class="download-complete-icon-box">
                   <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 8-6 4 6 4V8Z"/><rect width="14" height="12" x="2" y="6" rx="2" ry="2"/></svg>
                 </div>
@@ -210,7 +211,7 @@
             </div>
             <div class="download-complete-body">
               <div id="audio-complete-thumb-wrap" class="download-complete-thumb-wrap" title="Drag to import file">
-                <img id="audio-complete-thumb" class="download-complete-thumb-img" src="" alt="Thumbnail" style="display: none;">
+                <img id="audio-complete-thumb" class="download-complete-thumb-img" alt="Thumbnail" style="display: none;">
                 <div id="audio-complete-icon" class="download-complete-icon-box">
                   <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
                 </div>
@@ -294,7 +295,7 @@
             </div>
             <div class="download-complete-body">
               <div id="instagram-complete-thumb-wrap" class="download-complete-thumb-wrap" title="Drag to import file">
-                <img id="instagram-complete-thumb" class="download-complete-thumb-img" src="" alt="Thumbnail" style="display: none;">
+                <img id="instagram-complete-thumb" class="download-complete-thumb-img" alt="Thumbnail" style="display: none;">
                 <div id="instagram-complete-icon" class="download-complete-icon-box">
                   <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="20" x="2" y="2" rx="5" ry="5"/><path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z"/><line x1="17.5" x2="17.51" y1="6.5" y2="6.5"/></svg>
                 </div>
@@ -378,7 +379,7 @@
             </div>
             <div class="download-complete-body">
               <div id="subtitles-complete-thumb-wrap" class="download-complete-thumb-wrap" title="Drag to import file">
-                <img id="subtitles-complete-thumb" class="download-complete-thumb-img" src="" alt="Thumbnail" style="display: none;">
+                <img id="subtitles-complete-thumb" class="download-complete-thumb-img" alt="Thumbnail" style="display: none;">
                 <div id="subtitles-complete-icon" class="download-complete-icon-box">
                   <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
                 </div>
@@ -436,7 +437,7 @@
                 
                 <!-- Video Title & Details -->
                 <div class="clipper-video-info" style="display: flex; gap: 1rem; align-items: center; background-color: hsl(var(--muted) / 0.2); padding: 0.75rem; border-radius: var(--radius); border: 1px solid hsl(var(--border)); flex-shrink: 0;">
-                  <img id="clipper-video-thumbnail" src="" alt="Thumbnail" style="width: 80px; height: 45px; object-fit: cover; border-radius: 4px; border: 1px solid hsl(var(--border));">
+                  <img id="clipper-video-thumbnail" alt="Thumbnail" style="width: 80px; height: 45px; object-fit: cover; border-radius: 4px; border: 1px solid hsl(var(--border));">
                   <div style="flex: 1; min-width: 0;">
                     <h4 id="clipper-video-title" style="font-weight: 600; font-size: 0.9rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-bottom: 2px;">Video Title</h4>
                     <span id="clipper-video-duration-badge" class="badge">00:00</span>
@@ -445,7 +446,7 @@
 
                 <!-- Video Player Container -->
                 <div class="clipper-player-container" style="position: relative; background-color: #000; border-radius: var(--radius); border: 1px solid hsl(var(--border)); display: flex; justify-content: center; align-items: center; aspect-ratio: 16/9; max-height: 280px; overflow: hidden; flex-shrink: 0;">
-                  <video id="clipper-video-player" style="width: 100%; height: 100%; max-height: 280px;" preload="auto" controls></video>
+                  <video id="clipper-video-player" style="width: 100%; height: 100%; max-height: 280px;" preload="metadata" controls></video>
                   <audio id="clipper-audio-player" preload="auto" style="display: none;"></audio>
                   <div id="clipper-player-error" style="display: none; position: absolute; top: 0; left: 0; width: 100%; height: 100%; background-color: rgba(20, 20, 20, 0.95); flex-direction: column; justify-content: center; align-items: center; padding: 1.5rem; text-align: center; z-index: 10;">
                     <svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color: hsl(var(--muted-foreground)); margin-bottom: 0.5rem;"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" x2="12" y1="9" y2="13"/><line x1="12" x2="12.01" y1="17" y2="17"/></svg>
@@ -553,7 +554,7 @@
             </div>
             <div class="download-complete-body">
               <div id="clipper-complete-thumb-wrap" class="download-complete-thumb-wrap" title="Drag to import file">
-                <img id="clipper-complete-thumb" class="download-complete-thumb-img" src="" alt="Thumbnail" style="display: none;">
+                <img id="clipper-complete-thumb" class="download-complete-thumb-img" alt="Thumbnail" style="display: none;">
                 <div id="clipper-complete-icon" class="download-complete-icon-box">
                   <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7.22 10.58a5 5 0 1 0 0-7.16 5 5 0 0 0 0 7.16Zm0 0L17 21m-9.78-10.42 2.56-2.56m0 0a5 5 0 1 0-7.16 0 5 5 0 0 0 7.16 0Zm0 0L17 3m-7.22 7.58 2.56 2.56"/></svg>
                 </div>
@@ -617,7 +618,7 @@
 
                 <!-- VOD Title & Details -->
                 <div class="twitch-video-info">
-                  <img id="twitch-video-thumbnail" src="" alt="Thumbnail">
+                  <img id="twitch-video-thumbnail" alt="Thumbnail">
                   <div style="flex: 1; min-width: 0;">
                     <h4 id="twitch-video-title">VOD Title</h4>
                     <div class="twitch-video-meta-row">
@@ -765,7 +766,7 @@
             </div>
             <div class="download-complete-body">
               <div id="twitch-complete-thumb-wrap" class="download-complete-thumb-wrap" title="Drag to import file">
-                <img id="twitch-complete-thumb" class="download-complete-thumb-img" src="" alt="Thumbnail" style="display: none;">
+                <img id="twitch-complete-thumb" class="download-complete-thumb-img" alt="Thumbnail" style="display: none;">
                 <div id="twitch-complete-icon" class="download-complete-icon-box">
                   <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2H3v16h5v4l4-4h5l4-4V2zm-10 9V7m5 4V7"/></svg>
                 </div>
@@ -976,7 +977,7 @@
                 <div class="divider-left-pane">
                   <!-- Video Player Container -->
                   <div class="clipper-player-container" style="position: relative; background-color: #000; border-radius: var(--radius); border: 1px solid hsl(var(--border)); display: flex; justify-content: center; align-items: center; aspect-ratio: 16/9; max-height: 280px; overflow: hidden; flex-shrink: 0; width: 100%;">
-                    <video id="divider-video-player" style="width: 100%; height: 100%; max-height: 280px;" preload="auto" controls></video>
+                    <video id="divider-video-player" style="width: 100%; height: 100%; max-height: 280px;" preload="metadata" controls></video>
                   </div>
 
                   <!-- Timeline & Scrubber -->
@@ -1079,7 +1080,7 @@
                     <div class="divider-modes-container" style="display: grid; grid-template-columns: repeat(2, 1fr); gap: 0.5rem; margin-bottom: 1rem;">
                       <div class="divider-mode-card active" data-mode="fast" style="padding: 0.65rem;">
                         <div class="divider-mode-image-wrapper">
-                          <img src="assets/fast_split.png" alt="Fast Split" class="divider-mode-thumb">
+                          <img src="assets/fast_split.png" alt="Fast Split" class="divider-mode-thumb" loading="lazy" decoding="async">
                         </div>
                         <input type="radio" name="divider-mode" value="fast" checked>
                         <div class="divider-mode-header">
@@ -1090,7 +1091,7 @@
                       </div>
                       <div class="divider-mode-card" data-mode="precise" style="padding: 0.65rem;">
                         <div class="divider-mode-image-wrapper">
-                          <img src="assets/precise_split.png" alt="Precise Split" class="divider-mode-thumb">
+                          <img src="assets/precise_split.png" alt="Precise Split" class="divider-mode-thumb" loading="lazy" decoding="async">
                         </div>
                         <input type="radio" name="divider-mode" value="precise">
                         <div class="divider-mode-header">
@@ -1101,7 +1102,7 @@
                       </div>
                       <div class="divider-mode-card" data-mode="chunks" style="padding: 0.65rem;">
                         <div class="divider-mode-image-wrapper">
-                          <img src="assets/equal_chunks.png" alt="Equal Chunks" class="divider-mode-thumb">
+                          <img src="assets/equal_chunks.png" alt="Equal Chunks" class="divider-mode-thumb" loading="lazy" decoding="async">
                         </div>
                         <input type="radio" name="divider-mode" value="chunks">
                         <div class="divider-mode-header">
@@ -1112,7 +1113,7 @@
                       </div>
                       <div class="divider-mode-card" data-mode="spatial" style="padding: 0.65rem;">
                         <div class="divider-mode-image-wrapper">
-                          <img src="assets/spatial_split.png" alt="Spatial Split" class="divider-mode-thumb">
+                          <img src="assets/spatial_split.png" alt="Spatial Split" class="divider-mode-thumb" loading="lazy" decoding="async">
                         </div>
                         <input type="radio" name="divider-mode" value="spatial">
                         <div class="divider-mode-header">
@@ -1270,7 +1271,7 @@
                 <div class="divider-left-pane">
                   <!-- Video Player Container -->
                   <div class="clipper-player-container" style="position: relative; background-color: #000; border-radius: var(--radius); border: 1px solid hsl(var(--border)); display: flex; justify-content: center; align-items: center; aspect-ratio: 16/9; max-height: 280px; overflow: hidden; flex-shrink: 0; width: 100%;">
-                    <video id="gif-video-player" style="width: 100%; height: 100%; max-height: 280px;" preload="auto" controls></video>
+                    <video id="gif-video-player" style="width: 100%; height: 100%; max-height: 280px;" preload="metadata" controls></video>
                   </div>
 
                   <!-- Timeline & Scrubber -->
@@ -2430,7 +2431,7 @@
                 <div id="acoustid-credentials-container" class="form-group" style="margin-top: 1.25rem;">
                   <label for="settings-acoustid-key">AcoustID Client API Key</label>
                   <input type="text" id="settings-acoustid-key" placeholder="Enter AcoustID API Key (e.g. 8XaXgX...)">
-                  <p class="settings-help">The Music Finder scans and fingerprints tracks locally and queries AcoustID. Sign up for a free Client API Key at <a href="https://acoustid.org/" target="_blank" style="color: hsl(var(--primary)); text-decoration: underline;">acoustid.org</a> to get yours.</p>
+                  <p class="settings-help">The Music Finder scans and fingerprints tracks locally and queries AcoustID. Sign up for a free Client API Key at <a href="https://acoustid.org/" target="_blank" rel="noopener noreferrer" style="color: hsl(var(--primary)); text-decoration: underline;">acoustid.org</a> to get yours.</p>
                 </div>
 
                 <!-- ACRCloud credentials container -->
@@ -2446,7 +2447,7 @@
                   <div class="form-group" style="margin-bottom: 0;">
                     <label for="settings-acrcloud-host">ACRCloud Host</label>
                     <input type="text" id="settings-acrcloud-host" placeholder="identify-us-west-2.acrcloud.com">
-                    <p class="settings-help">Your project-specific ACRCloud host (e.g., identify-eu-west-1.acrcloud.com or identify-us-west-2.acrcloud.com). Get your access details at <a href="https://console.acrcloud.com/" target="_blank" style="color: hsl(var(--primary)); text-decoration: underline;">console.acrcloud.com</a>.</p>
+                    <p class="settings-help">Your project-specific ACRCloud host (e.g., identify-eu-west-1.acrcloud.com or identify-us-west-2.acrcloud.com). Get your access details at <a href="https://console.acrcloud.com/" target="_blank" rel="noopener noreferrer" style="color: hsl(var(--primary)); text-decoration: underline;">console.acrcloud.com</a>.</p>
                   </div>
                 </div>
 
@@ -2491,7 +2492,7 @@
         <div class="active-download-header">
           <div class="active-download-media-info">
             <div id="active-download-thumb-wrap" class="active-download-thumb-wrap">
-              <img id="active-download-thumb" class="active-download-thumb-img" src="" alt="Thumbnail" style="display: none;">
+              <img id="active-download-thumb" class="active-download-thumb-img" alt="Thumbnail" style="display: none;">
               <div id="active-download-icon" class="active-download-icon-box">
                 <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="animate-spin-slow"><circle cx="12" cy="12" r="9" stroke-opacity="0.22"/><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>
               </div>
@@ -2671,7 +2672,7 @@
           <div id="onboarding-acoustid-container" class="form-group text-left" style="margin-top: 1rem;">
             <label for="onboarding-acoustid-key">AcoustID Client API Key</label>
             <input type="text" id="onboarding-acoustid-key" placeholder="Enter AcoustID Key (e.g. 8XaXgX...)">
-            <p class="settings-help">Required for free song identification. Sign up at <a href="https://acoustid.org/" target="_blank" style="color: hsl(var(--primary)); text-decoration: underline;">acoustid.org</a>.</p>
+            <p class="settings-help">Required for free song identification. Sign up at <a href="https://acoustid.org/" target="_blank" rel="noopener noreferrer" style="color: hsl(var(--primary)); text-decoration: underline;">acoustid.org</a>.</p>
           </div>
 
           <!-- ACRCloud Credentials -->
@@ -2687,7 +2688,7 @@
             <div class="form-group text-left">
               <label for="onboarding-acrcloud-host">ACRCloud Host</label>
               <input type="text" id="onboarding-acrcloud-host" placeholder="identify-us-west-2.acrcloud.com">
-              <p class="settings-help">Project host region (from <a href="https://console.acrcloud.com/" target="_blank" style="color: hsl(var(--primary)); text-decoration: underline;">console.acrcloud.com</a>).</p>
+              <p class="settings-help">Project host region (from <a href="https://console.acrcloud.com/" target="_blank" rel="noopener noreferrer" style="color: hsl(var(--primary)); text-decoration: underline;">console.acrcloud.com</a>).</p>
             </div>
           </div>
         </div>

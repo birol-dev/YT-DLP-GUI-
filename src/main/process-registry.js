@@ -1,6 +1,6 @@
 const { app, BrowserWindow, WebContentsView, ipcMain, shell, dialog, protocol, net, nativeImage, session, clipboard } = require('electron');
 const path = require('path');
-const { spawn, exec, spawnSync } = require('child_process');
+const { spawn, exec, execFile, spawnSync } = require('child_process');
 const { pathToFileURL } = require('url');
 const fs = require('fs');
 const https = require('https');
@@ -45,9 +45,9 @@ function registerProcess(proc, meta = {}) {
     activeYtDlpProcesses.delete(proc);
     processMeta.delete(proc);
   };
-  proc.on('close', cleanUp);
-  proc.on('exit', cleanUp);
-  proc.on('error', cleanUp);
+  proc.once('close', cleanUp);
+  proc.once('exit', cleanUp);
+  proc.once('error', cleanUp);
 }
 
 function registerYtDlpProcess(proc, meta = {}) {
@@ -70,7 +70,7 @@ async function killProcessTree(proc) {
   if (process.platform === 'win32') {
     try {
       await new Promise((resolve) => {
-        exec(`taskkill /F /T /PID ${pid}`, { windowsHide: true }, () => resolve());
+        execFile('taskkill', ['/F', '/T', '/PID', String(pid)], { windowsHide: true }, () => resolve());
       });
     } catch (e) {}
   }
@@ -85,15 +85,24 @@ async function killProcessTree(proc) {
 // Synchronous best-effort kill of every registered child, used while the app is quitting so no
 // yt-dlp/ffmpeg process outlives the window. Never touches processes this app did not spawn.
 function killAllRegisteredProcessesSync() {
+  const winPids = [];
+  const procsToKill = [];
   for (const proc of Array.from(activeProcesses)) {
     if (!proc || stoppedProcesses.has(proc)) continue;
     stoppedProcesses.add(proc);
-    const pid = proc.pid;
-    if (pid && process.platform === 'win32') {
-      try {
-        spawnSync('taskkill', ['/F', '/T', '/PID', String(pid)], { windowsHide: true, timeout: 3000 });
-      } catch (e) {}
+    procsToKill.push(proc);
+    if (proc.pid && process.platform === 'win32') {
+      winPids.push(String(proc.pid));
     }
+  }
+  if (winPids.length > 0) {
+    try {
+      const pidArgs = [];
+      for (const pid of winPids) pidArgs.push('/PID', pid);
+      spawnSync('taskkill', ['/F', '/T', ...pidArgs], { windowsHide: true, timeout: 3000 });
+    } catch (e) {}
+  }
+  for (const proc of procsToKill) {
     try { proc.kill('SIGKILL'); } catch (e) {}
   }
 }
@@ -135,14 +144,14 @@ async function stopAllBlockingTasks(win, reason = 'yt-dlp channel switch', optio
   }
 
   const killedGroups = new Set();
-  for (const proc of targets) {
+  await Promise.all(targets.map(async (proc) => {
     const meta = processMeta.get(proc);
     killedGroups.add(meta ? meta.group : 'other');
     await killProcessTree(proc);
     activeProcesses.delete(proc);
     activeYtDlpProcesses.delete(proc);
     processMeta.delete(proc);
-  }
+  }));
 
   if (!groupFilter && process.platform === 'win32') {
     try {

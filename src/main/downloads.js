@@ -111,14 +111,18 @@ async function buildVideoDownloadArgs({ url, quality, outPath }) {
     mergeFormat = 'mp4';
   }
   
+  const runtimePrefix = typeof ctx.getYtDlpRuntimePrefixArgs === 'function' ? ctx.getYtDlpRuntimePrefixArgs() : [];
+  const hasFfmpegLoc = runtimePrefix.includes('--ffmpeg-location');
   const args = [
+    ...runtimePrefix,
     '-f', formatStr,
     '--merge-output-format', mergeFormat,
+    '--concurrent-fragments', '8',
     '-o', outPath,
     '--no-mtime',
   ];
 
-  if (fs.existsSync(ctx.localFfmpeg)) {
+  if (!hasFfmpegLoc && fs.existsSync(ctx.localFfmpeg)) {
     args.push('--ffmpeg-location', ctx.localBinDir);
   }
 
@@ -141,43 +145,56 @@ ipcMain.handle('probe-playlist', async (_event, url) => {
     return cached;
   }
 
-  const result = await ctx.runYtDlpProcess([
-    '--flat-playlist',
-    '--dump-single-json',
-    '--no-warnings',
-    '--',
-    url
-  ]);
-
-  if (result.code !== 0) {
-    const isLikelyPlaylist = /[?&]list=/.test(url) || /youtube\.com\/playlist/i.test(url);
-    const fallback = { isPlaylist: isLikelyPlaylist, playlistCount: 0, title: '' };
-    ctx.probePlaylistCache.set(cleanUrl, fallback);
-    return fallback;
+  const inflightKey = `playlist:${cleanUrl}`;
+  if (ctx.inFlightProbes.has(inflightKey)) {
+    return await ctx.inFlightProbes.get(inflightKey);
   }
 
-  try {
-    const parsed = JSON.parse(result.stdout);
-    const playlistCount = parsed.playlist_count || parsed.n_entries || 0;
-    const isPlaylist = parsed._type === 'playlist' || playlistCount > 1;
-    const probeRes = {
-      isPlaylist,
-      playlistCount: isPlaylist ? playlistCount : 0,
-      title: parsed.title || parsed.playlist_title || ''
-    };
-    ctx.probePlaylistCache.set(cleanUrl, probeRes);
-    return probeRes;
-  } catch {
-    const isLikelyPlaylist = /[?&]list=/.test(url) || /youtube\.com\/playlist/i.test(url);
-    const fallback = { isPlaylist: isLikelyPlaylist, playlistCount: 0, title: '' };
-    ctx.probePlaylistCache.set(cleanUrl, fallback);
-    return fallback;
-  }
+  const probePromise = (async () => {
+    const result = await ctx.runYtDlpProcess([
+      '--flat-playlist',
+      '--dump-single-json',
+      '--no-warnings',
+      '--',
+      url
+    ]);
+
+    if (result.code !== 0) {
+      const isLikelyPlaylist = /[?&]list=/.test(url) || /youtube\.com\/playlist/i.test(url);
+      return { isPlaylist: isLikelyPlaylist, playlistCount: 0, title: '' };
+    }
+
+    try {
+      const parsed = JSON.parse(result.stdout);
+      const playlistCount = parsed.playlist_count || parsed.n_entries || 0;
+      const isPlaylist = parsed._type === 'playlist' || playlistCount > 1;
+      const probeRes = {
+        isPlaylist,
+        playlistCount: isPlaylist ? playlistCount : 0,
+        title: parsed.title || parsed.playlist_title || ''
+      };
+      ctx.probePlaylistCache.set(cleanUrl, probeRes);
+      return probeRes;
+    } catch {
+      const isLikelyPlaylist = /[?&]list=/.test(url) || /youtube\.com\/playlist/i.test(url);
+      return { isPlaylist: isLikelyPlaylist, playlistCount: 0, title: '' };
+    }
+  })().finally(() => {
+    ctx.inFlightProbes.delete(inflightKey);
+  });
+
+  ctx.inFlightProbes.set(inflightKey, probePromise);
+  return await probePromise;
 });
 
-ipcMain.on('download-video', async (event, { url, quality }) => {
+ipcMain.on('download-video', async (event, payload) => {
+  const { url, quality } = payload || {};
   const win = BrowserWindow.fromWebContents(event.sender);
   if (ctx.isYtDlpSwitchInProgress(win, 'download-error')) return;
+  if (!url || typeof url !== 'string' || !url.trim()) {
+    safeSend(win, 'download-error', '[VIDEO] Invalid URL.');
+    return;
+  }
   const cancelToken = downloadCancelToken;
 
   const baseDir = ctx.settings.downloadDir || app.getPath('downloads');
@@ -194,13 +211,16 @@ ipcMain.on('download-video', async (event, { url, quality }) => {
   
   const ytDlpPath = ctx.getYtDlpPath();
   const downloadStartedAt = Date.now();
-  const ytProcess = spawn(ytDlpPath, args);
+  const ytProcess = spawn(ytDlpPath, args, { windowsHide: true });
   ctx.registerYtDlpProcess(ytProcess);
   const throttledProgress = ctx.createThrottledProgressSender(win, 'download-progress', 50);
   const output = createOutputTracker();
   let finalPath = '';
+  let settled = false;
 
   ytProcess.on('error', (err) => {
+    if (settled) return;
+    settled = true;
     throttledProgress.flush();
     safeSend(win, 'download-error', `[VIDEO] Failed to start yt-dlp: ${err.message}`);
   });
@@ -211,6 +231,8 @@ ipcMain.on('download-video', async (event, { url, quality }) => {
   });
   ytProcess.stderr.on('data', (data) => throttledProgress.push(data.toString()));
   ytProcess.on('close', (code, signal) => {
+    if (settled) return;
+    settled = true;
     throttledProgress.flush();
     if (code === 0) {
       const finished = output.end();
@@ -224,9 +246,14 @@ ipcMain.on('download-video', async (event, { url, quality }) => {
   });
 });
 
-ipcMain.on('download-audio', async (event, { url }) => {
+ipcMain.on('download-audio', async (event, payload) => {
+  const { url } = payload || {};
   const win = BrowserWindow.fromWebContents(event.sender);
   if (ctx.isYtDlpSwitchInProgress(win, 'download-error')) return;
+  if (!url || typeof url !== 'string' || !url.trim()) {
+    safeSend(win, 'download-error', '[AUDIO] Invalid URL.');
+    return;
+  }
   const cancelToken = downloadCancelToken;
 
   const baseDir = ctx.settings.downloadDir || app.getPath('downloads');
@@ -238,11 +265,15 @@ ipcMain.on('download-audio', async (event, { url }) => {
   
   // Dynamic audio format selection based on settings
   const audioFormat = ctx.settings.audioFormat || 'mp3';
+  const runtimePrefix = typeof ctx.getYtDlpRuntimePrefixArgs === 'function' ? ctx.getYtDlpRuntimePrefixArgs() : [];
+  const hasFfmpegLoc = runtimePrefix.includes('--ffmpeg-location');
   
   const args = [
+    ...runtimePrefix,
     '-f', 'bestaudio',
     '-x',
     '--audio-format', audioFormat,
+    '--concurrent-fragments', '8',
   ];
 
   if (audioFormat === 'mp3') {
@@ -255,7 +286,7 @@ ipcMain.on('download-audio', async (event, { url }) => {
     '--no-mtime'
   );
 
-  if (fs.existsSync(ctx.localFfmpeg)) {
+  if (!hasFfmpegLoc && fs.existsSync(ctx.localFfmpeg)) {
     args.push('--ffmpeg-location', ctx.localBinDir);
   }
 
@@ -267,13 +298,16 @@ ipcMain.on('download-audio', async (event, { url }) => {
   
   const ytDlpPath = ctx.getYtDlpPath();
   const downloadStartedAt = Date.now();
-  const ytProcess = spawn(ytDlpPath, finalArgs);
+  const ytProcess = spawn(ytDlpPath, finalArgs, { windowsHide: true });
   ctx.registerYtDlpProcess(ytProcess);
   const throttledProgress = ctx.createThrottledProgressSender(win, 'download-progress', 50);
   const output = createOutputTracker();
   let finalPath = '';
+  let settled = false;
 
   ytProcess.on('error', (err) => {
+    if (settled) return;
+    settled = true;
     throttledProgress.flush();
     safeSend(win, 'download-error', `[AUDIO] Failed to start yt-dlp: ${err.message}`);
   });
@@ -284,6 +318,8 @@ ipcMain.on('download-audio', async (event, { url }) => {
   });
   ytProcess.stderr.on('data', (data) => throttledProgress.push(data.toString()));
   ytProcess.on('close', (code, signal) => {
+    if (settled) return;
+    settled = true;
     throttledProgress.flush();
     if (code === 0) {
       const finished = output.end();
@@ -297,9 +333,14 @@ ipcMain.on('download-audio', async (event, { url }) => {
   });
 });
 
-ipcMain.on('download-subtitles', async (event, { url, lang }) => {
+ipcMain.on('download-subtitles', async (event, payload) => {
+  const { url, lang } = payload || {};
   const win = BrowserWindow.fromWebContents(event.sender);
   if (ctx.isYtDlpSwitchInProgress(win, 'download-error')) return;
+  if (!url || typeof url !== 'string' || !url.trim()) {
+    safeSend(win, 'download-error', '[SUBS] Invalid URL.');
+    return;
+  }
   const cancelToken = downloadCancelToken;
 
   const baseDir = ctx.settings.downloadDir || app.getPath('downloads');
@@ -343,13 +384,16 @@ ipcMain.on('download-subtitles', async (event, { url, lang }) => {
   
   const ytDlpPath = ctx.getYtDlpPath();
   const downloadStartedAt = Date.now();
-  const ytProcess = spawn(ytDlpPath, finalArgs);
+  const ytProcess = spawn(ytDlpPath, finalArgs, { windowsHide: true });
   ctx.registerYtDlpProcess(ytProcess);
   const throttledProgress = ctx.createThrottledProgressSender(win, 'download-progress', 50);
   const output = createOutputTracker();
   let finalPath = '';
+  let settled = false;
 
   ytProcess.on('error', (err) => {
+    if (settled) return;
+    settled = true;
     throttledProgress.flush();
     safeSend(win, 'download-error', `[SUBS] Failed to start yt-dlp: ${err.message}`);
   });
@@ -360,7 +404,13 @@ ipcMain.on('download-subtitles', async (event, { url, lang }) => {
   });
   ytProcess.stderr.on('data', (data) => throttledProgress.push(data.toString()));
   ytProcess.on('close', (code, signal) => {
+    if (settled) return;
+    settled = true;
     throttledProgress.flush();
+    if (ctx.wasProcessStopped(ytProcess)) {
+      reportAbnormalDownloadExit(win, ytProcess, code, signal, '[SUBS]', '');
+      return;
+    }
     const finished = output.end();
     finalPath = resolveFinalDownloadPath(finished.filePath, subsDir, downloadStartedAt);
     const hasSubtitleFile = !!(finalPath && fs.existsSync(finalPath));
@@ -382,9 +432,14 @@ ipcMain.on('download-subtitles', async (event, { url, lang }) => {
 // finds the first file, reports "already downloaded" and hands back the wrong video.
 const INSTAGRAM_FILE_NAME = '%(title).120B [%(id)s].%(ext)s';
 
-ipcMain.on('download-instagram', async (event, { url, format }) => {
+ipcMain.on('download-instagram', async (event, payload) => {
+  let { url, format } = payload || {};
   const win = BrowserWindow.fromWebContents(event.sender);
   if (ctx.isYtDlpSwitchInProgress(win, 'download-error')) return;
+  if (!url || typeof url !== 'string' || !url.trim()) {
+    safeSend(win, 'download-error', '[INSTAGRAM] Invalid URL.');
+    return;
+  }
   const cancelToken = downloadCancelToken;
 
   url = ctx.normalizeInstagramUrl(url);
@@ -392,6 +447,8 @@ ipcMain.on('download-instagram', async (event, { url, format }) => {
   if (cancelToken !== downloadCancelToken || ctx.ytDlpChannelSwitchInProgress) return;
 
   const baseDir = ctx.settings.downloadDir || app.getPath('downloads');
+  const runtimePrefix = typeof ctx.getYtDlpRuntimePrefixArgs === 'function' ? ctx.getYtDlpRuntimePrefixArgs() : [];
+  const hasFfmpegLoc = runtimePrefix.includes('--ffmpeg-location');
   
   let outPath = '';
   let args = [];
@@ -405,9 +462,11 @@ ipcMain.on('download-instagram', async (event, { url, format }) => {
     
     const audioFormat = ctx.settings.audioFormat || 'mp3';
     args = [
+      ...runtimePrefix,
       '-f', 'bestaudio',
       '-x',
       '--audio-format', audioFormat,
+      '--concurrent-fragments', '8',
     ];
     if (audioFormat === 'mp3') {
       args.push('--audio-quality', '0');
@@ -435,8 +494,10 @@ ipcMain.on('download-instagram', async (event, { url, format }) => {
     }
     
     args = [
+      ...runtimePrefix,
       '-f', formatStr,
       '--merge-output-format', mergeFormat,
+      '--concurrent-fragments', '8',
     ];
   }
   
@@ -445,7 +506,7 @@ ipcMain.on('download-instagram', async (event, { url, format }) => {
     '--no-mtime'
   );
   
-  if (fs.existsSync(ctx.localFfmpeg)) {
+  if (!hasFfmpegLoc && fs.existsSync(ctx.localFfmpeg)) {
     args.push('--ffmpeg-location', ctx.localBinDir);
   }
   
@@ -458,14 +519,17 @@ ipcMain.on('download-instagram', async (event, { url, format }) => {
   
   const ytDlpPath = ctx.getYtDlpPath();
   const downloadStartedAt = Date.now();
-  const ytProcess = spawn(ytDlpPath, finalArgs);
+  const ytProcess = spawn(ytDlpPath, finalArgs, { windowsHide: true });
   ctx.registerYtDlpProcess(ytProcess);
   const throttledProgress = ctx.createThrottledProgressSender(win, 'download-progress', 50);
   const output = createOutputTracker();
   let finalPath = '';
   let stderrOutput = '';
+  let settled = false;
 
   ytProcess.on('error', (err) => {
+    if (settled) return;
+    settled = true;
     throttledProgress.flush();
     safeSend(win, 'download-error', `[INSTAGRAM ${label}] Failed to start yt-dlp: ${err.message}`);
   });
@@ -477,10 +541,12 @@ ipcMain.on('download-instagram', async (event, { url, format }) => {
   });
   ytProcess.stderr.on('data', (data) => {
     const text = data.toString();
-    stderrOutput += text;
+    stderrOutput = (stderrOutput + text).slice(-8192);
     throttledProgress.push(text);
   });
   ytProcess.on('close', (code, signal) => {
+    if (settled) return;
+    settled = true;
     throttledProgress.flush();
     if (code === 0) {
       const type = format === 'audio' ? 'ig-audio' : 'ig-video';
@@ -504,6 +570,7 @@ ipcMain.on('continue-anyway', (event) => {
   ctx.saveSettingsInternal({ firstRunComplete: true });
 });
 
+ctx.getDownloadCancelToken = () => downloadCancelToken;
 ctx.isTemporaryDownloadPath = isTemporaryDownloadPath;
 ctx.findNewestCompletedFile = findNewestCompletedFile;
 ctx.resolveFinalDownloadPath = resolveFinalDownloadPath;

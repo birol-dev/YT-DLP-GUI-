@@ -44,19 +44,11 @@ async function checkDependencies() {
   const ffmpegLocal = fs.existsSync(ctx.localFfmpeg);
   const fpcalcLocal = fs.existsSync(ctx.localFpcalc);
 
-  let ytDlpGlobal = false;
-  let ffmpegGlobal = false;
-  let fpcalcGlobal = false;
-
-  if (!ytDlpLocal) {
-    ytDlpGlobal = await isCommandInPath('yt-dlp');
-  }
-  if (!ffmpegLocal) {
-    ffmpegGlobal = await isCommandInPath('ffmpeg');
-  }
-  if (!fpcalcLocal) {
-    fpcalcGlobal = await isCommandInPath('fpcalc');
-  }
+  const [ytDlpGlobal, ffmpegGlobal, fpcalcGlobal] = await Promise.all([
+    ytDlpLocal ? false : isCommandInPath('yt-dlp'),
+    ffmpegLocal ? false : isCommandInPath('ffmpeg'),
+    fpcalcLocal ? false : isCommandInPath('fpcalc')
+  ]);
 
   return {
     ytDlp: {
@@ -168,6 +160,8 @@ function downloadFile(url, destPath, win, itemName, onProgress) {
 
         const totalBytes = parseInt(response.headers['content-length'], 10) || 0;
         let downloadedBytes = 0;
+        let lastSentProgress = -1;
+        let lastEmitAt = 0;
         file = fs.createWriteStream(destPath);
 
         response.on('data', (chunk) => {
@@ -176,21 +170,26 @@ function downloadFile(url, destPath, win, itemName, onProgress) {
           if (totalBytes > 0) {
             progress = Math.min(100, Math.round((downloadedBytes / totalBytes) * 100));
           }
-          if (win && !win.isDestroyed() && win.webContents) {
-            try {
-              win.webContents.send('dependency-status', {
-                type: 'progress',
-                item: itemName,
-                progress: progress,
-                downloadedBytes,
-                totalBytes
-              });
-            } catch (e) {}
-          }
-          if (typeof onProgress === 'function') {
-            try {
-              onProgress({ progress, downloadedBytes, totalBytes });
-            } catch (e) {}
+          const now = Date.now();
+          if (progress === 100 || progress !== lastSentProgress || (now - lastEmitAt) >= 50) {
+            lastSentProgress = progress;
+            lastEmitAt = now;
+            if (win && !win.isDestroyed() && win.webContents) {
+              try {
+                win.webContents.send('dependency-status', {
+                  type: 'progress',
+                  item: itemName,
+                  progress: progress,
+                  downloadedBytes,
+                  totalBytes
+                });
+              } catch (e) {}
+            }
+            if (typeof onProgress === 'function') {
+              try {
+                onProgress({ progress, downloadedBytes, totalBytes });
+              } catch (e) {}
+            }
           }
         });
 
@@ -219,31 +218,40 @@ function downloadFile(url, destPath, win, itemName, onProgress) {
   });
 }
 
-function extractZip(archivePath, destDir) {
-  let command;
-  let args;
-  if (!archivePath.endsWith('.zip')) {
-    command = 'tar';
-    args = ['-xzf', archivePath, '-C', destDir];
-  } else if (process.platform === 'win32') {
-    // Inside single quotes PowerShell only needs the quote itself doubled (C:\Users\O'Brien).
-    const quote = (value) => `'${value.replace(/'/g, "''")}'`;
-    command = 'powershell.exe';
-    args = ['-NoProfile', '-NonInteractive', '-Command',
-      `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; Expand-Archive -LiteralPath ${quote(archivePath)} -DestinationPath ${quote(destDir)} -Force`];
-  } else {
-    command = 'unzip';
-    args = ['-o', archivePath, '-d', destDir];
-  }
-  // Started from PowerShell 7, the app inherits a PSModulePath whose Expand-Archive does not run in
-  // Windows PowerShell. Without the variable powershell.exe finds its own modules.
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== 'psmodulepath'));
+function execFilePromise(command, args, opts) {
   return new Promise((resolve, reject) => {
-    execFile(command, args, { windowsHide: true, env }, (error) => {
+    execFile(command, args, opts, (error) => {
       if (error) reject(error);
       else resolve();
     });
   });
+}
+
+async function extractZip(archivePath, destDir) {
+  // Started from PowerShell 7, the app inherits a PSModulePath whose Expand-Archive does not run in
+  // Windows PowerShell. Without the variable powershell.exe finds its own modules.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== 'psmodulepath'));
+
+  if (!archivePath.endsWith('.zip')) {
+    return execFilePromise('tar', ['-xzf', archivePath, '-C', destDir], { windowsHide: true, env });
+  }
+
+  if (process.platform === 'win32') {
+    // Windows 10/11 includes bsdtar (tar.exe) which extracts .zip ~15-30x faster than PowerShell Expand-Archive.
+    try {
+      await execFilePromise('tar.exe', ['-xf', archivePath, '-C', destDir], { windowsHide: true, env });
+      return;
+    } catch {
+      // Fall back to PowerShell Expand-Archive if tar.exe is unavailable or fails on an archive.
+    }
+    // Inside single quotes PowerShell only needs the quote itself doubled (C:\Users\O'Brien).
+    const quote = (value) => `'${value.replace(/'/g, "''")}'`;
+    const psArgs = ['-NoProfile', '-NonInteractive', '-Command',
+      `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; Expand-Archive -LiteralPath ${quote(archivePath)} -DestinationPath ${quote(destDir)} -Force`];
+    return execFilePromise('powershell.exe', psArgs, { windowsHide: true, env });
+  }
+
+  return execFilePromise('unzip', ['-o', archivePath, '-d', destDir], { windowsHide: true, env });
 }
 
 // Windows cannot overwrite an ffmpeg.exe that is encoding (Expand-Archive leaves the old file and
@@ -256,6 +264,8 @@ async function installFfmpegArchive(zipPath) {
     const unpacked = path.join(unpackDir, path.basename(ctx.localFfmpeg));
     if (!fs.existsSync(unpacked)) throw new Error('The FFmpeg archive does not contain FFmpeg.');
     await ctx.replaceLocalBinary(unpacked, ctx.localFfmpeg, { minSizeBytes: 1000000, killHolders: false });
+    invalidateFfmpegVersionCache();
+    if (typeof ctx.invalidateCompressCapabilities === 'function') ctx.invalidateCompressCapabilities();
   } finally {
     for (const leftover of [unpackDir, zipPath]) {
       try {
@@ -309,117 +319,127 @@ async function setupDependencies(win) {
       fs.mkdirSync(ctx.localBinDir, { recursive: true });
     }
 
+    const setupTasks = [];
+
     if (needYtDlp) {
-      notify({ type: 'download-start', item: 'yt-dlp' });
-      const tempPath = path.join(ctx.localBinDir, `yt-dlp.tmp_${Date.now()}`);
-      await downloadFile(urls.ytDlp, tempPath, win, 'yt-dlp');
-      await ctx.replaceLocalBinary(tempPath, ctx.localYtDlp, { minSizeBytes: 1000000 });
+      setupTasks.push((async () => {
+        notify({ type: 'download-start', item: 'yt-dlp' });
+        const tempPath = path.join(ctx.localBinDir, `yt-dlp.tmp_${Date.now()}`);
+        await downloadFile(urls.ytDlp, tempPath, win, 'yt-dlp');
+        await ctx.replaceLocalBinary(tempPath, ctx.localYtDlp, { minSizeBytes: 1000000 });
 
-      const versionResult = await ctx.runYtDlpProcess(['--version'], false, 15000);
-      const version = (versionResult.stdout || '').trim();
-      ctx.saveSettingsInternal({
-        ytDlpInstalledChannel: ctx.normalizeYtDlpChannel(ctx.settings.ytDlpChannel),
-        ytDlpInstalledVersion: version
-      });
+        const versionResult = await ctx.runYtDlpProcess(['--version'], false, 15000);
+        const version = (versionResult.stdout || '').trim();
+        ctx.saveSettingsInternal({
+          ytDlpInstalledChannel: ctx.normalizeYtDlpChannel(ctx.settings.ytDlpChannel),
+          ytDlpInstalledVersion: version
+        });
 
-      notify({ type: 'download-complete', item: 'yt-dlp' });
+        notify({ type: 'download-complete', item: 'yt-dlp' });
+      })());
     }
 
     if (needFfmpeg) {
-      notify({ type: 'download-start', item: 'ffmpeg' });
-      const zipPath = path.join(ctx.localBinDir, 'ffmpeg.zip');
-      await downloadFile(urls.ffmpeg, zipPath, win, 'ffmpeg');
+      setupTasks.push((async () => {
+        notify({ type: 'download-start', item: 'ffmpeg' });
+        const zipPath = path.join(ctx.localBinDir, 'ffmpeg.zip');
+        await downloadFile(urls.ffmpeg, zipPath, win, 'ffmpeg');
 
-      notify({ type: 'extracting', item: 'ffmpeg' });
-      await installFfmpegArchive(zipPath);
-      notify({ type: 'download-complete', item: 'ffmpeg' });
+        notify({ type: 'extracting', item: 'ffmpeg' });
+        await installFfmpegArchive(zipPath);
+        notify({ type: 'download-complete', item: 'ffmpeg' });
+      })());
     }
 
     if (needFpcalc) {
-      notify({ type: 'download-start', item: 'fpcalc' });
-      const ext = process.platform === 'win32' ? '.zip' : '.tar.gz';
-      const archivePath = path.join(ctx.localBinDir, 'fpcalc' + ext);
-      await downloadFile(urls.fpcalc, archivePath, win, 'fpcalc');
+      setupTasks.push((async () => {
+        notify({ type: 'download-start', item: 'fpcalc' });
+        const ext = process.platform === 'win32' ? '.zip' : '.tar.gz';
+        const archivePath = path.join(ctx.localBinDir, 'fpcalc' + ext);
+        await downloadFile(urls.fpcalc, archivePath, win, 'fpcalc');
 
-      notify({ type: 'extracting', item: 'fpcalc' });
-      await extractZip(archivePath, ctx.localBinDir);
+        notify({ type: 'extracting', item: 'fpcalc' });
+        await extractZip(archivePath, ctx.localBinDir);
 
-      try {
-        fs.unlinkSync(archivePath);
-      } catch (e) {
-        console.error('Failed to delete fpcalc archive:', e);
-      }
-
-      // Check for nested directory and move binary to localFpcalc
-      const platformDir = process.platform === 'win32' 
-        ? 'chromaprint-fpcalc-1.6.0-windows-x86_64' 
-        : (process.platform === 'darwin' ? 'chromaprint-fpcalc-1.6.0-macos-universal' : 'chromaprint-fpcalc-1.6.0-linux-x86_64');
-      
-      let foundFpcalc = '';
-      const checkAndSet = (p) => {
-        if (fs.existsSync(p) && fs.statSync(p).isFile()) {
-          foundFpcalc = p;
-          return true;
-        }
-        return false;
-      };
-      
-      const possiblePaths = [
-        path.join(ctx.localBinDir, `fpcalc${ctx.exeSuffix}`),
-        path.join(ctx.localBinDir, platformDir, `fpcalc${ctx.exeSuffix}`),
-        path.join(ctx.localBinDir, platformDir, 'bin', `fpcalc${ctx.exeSuffix}`)
-      ];
-      
-      for (const p of possiblePaths) {
-        if (checkAndSet(p)) break;
-      }
-      
-      if (!foundFpcalc) {
         try {
-          const entries = fs.readdirSync(ctx.localBinDir, { withFileTypes: true });
-          for (const entry of entries) {
-            if (entry.isDirectory()) {
-              const subDirPath = path.join(ctx.localBinDir, entry.name);
-              const subEntries = fs.readdirSync(subDirPath);
-              for (const subEntry of subEntries) {
-                if (subEntry === `fpcalc${ctx.exeSuffix}`) {
-                  foundFpcalc = path.join(subDirPath, subEntry);
-                  break;
-                }
-                if (subEntry === 'bin') {
-                  const binPath = path.join(subDirPath, 'bin', `fpcalc${ctx.exeSuffix}`);
-                  if (fs.existsSync(binPath)) {
-                    foundFpcalc = binPath;
+          fs.unlinkSync(archivePath);
+        } catch (e) {
+          console.error('Failed to delete fpcalc archive:', e);
+        }
+
+        // Check for nested directory and move binary to localFpcalc
+        const platformDir = process.platform === 'win32' 
+          ? 'chromaprint-fpcalc-1.6.0-windows-x86_64' 
+          : (process.platform === 'darwin' ? 'chromaprint-fpcalc-1.6.0-macos-universal' : 'chromaprint-fpcalc-1.6.0-linux-x86_64');
+        
+        let foundFpcalc = '';
+        const checkAndSet = (p) => {
+          if (fs.existsSync(p) && fs.statSync(p).isFile()) {
+            foundFpcalc = p;
+            return true;
+          }
+          return false;
+        };
+        
+        const possiblePaths = [
+          path.join(ctx.localBinDir, `fpcalc${ctx.exeSuffix}`),
+          path.join(ctx.localBinDir, platformDir, `fpcalc${ctx.exeSuffix}`),
+          path.join(ctx.localBinDir, platformDir, 'bin', `fpcalc${ctx.exeSuffix}`)
+        ];
+        
+        for (const p of possiblePaths) {
+          if (checkAndSet(p)) break;
+        }
+        
+        if (!foundFpcalc) {
+          try {
+            const entries = fs.readdirSync(ctx.localBinDir, { withFileTypes: true });
+            for (const entry of entries) {
+              if (entry.isDirectory()) {
+                const subDirPath = path.join(ctx.localBinDir, entry.name);
+                const subEntries = fs.readdirSync(subDirPath);
+                for (const subEntry of subEntries) {
+                  if (subEntry === `fpcalc${ctx.exeSuffix}`) {
+                    foundFpcalc = path.join(subDirPath, subEntry);
                     break;
+                  }
+                  if (subEntry === 'bin') {
+                    const binPath = path.join(subDirPath, 'bin', `fpcalc${ctx.exeSuffix}`);
+                    if (fs.existsSync(binPath)) {
+                      foundFpcalc = binPath;
+                      break;
+                    }
                   }
                 }
               }
+              if (foundFpcalc) break;
             }
-            if (foundFpcalc) break;
+          } catch (e) {
+            console.error('Search for nested fpcalc failed:', e);
           }
-        } catch (e) {
-          console.error('Search for nested fpcalc failed:', e);
         }
-      }
-      
-      if (foundFpcalc && foundFpcalc !== ctx.localFpcalc) {
-        if (fs.existsSync(ctx.localFpcalc)) {
-          fs.unlinkSync(ctx.localFpcalc);
-        }
-        fs.renameSync(foundFpcalc, ctx.localFpcalc);
-        try {
-          let parentDir = path.dirname(foundFpcalc);
-          if (path.basename(parentDir) === 'bin') {
+        
+        if (foundFpcalc && foundFpcalc !== ctx.localFpcalc) {
+          if (fs.existsSync(ctx.localFpcalc)) {
+            fs.unlinkSync(ctx.localFpcalc);
+          }
+          fs.renameSync(foundFpcalc, ctx.localFpcalc);
+          try {
+            let parentDir = path.dirname(foundFpcalc);
+            if (path.basename(parentDir) === 'bin') {
+              fs.rmdirSync(parentDir);
+              parentDir = path.dirname(parentDir);
+            }
             fs.rmdirSync(parentDir);
-            parentDir = path.dirname(parentDir);
-          }
-          fs.rmdirSync(parentDir);
-        } catch (e) {}
-      }
+          } catch (e) {}
+        }
 
-      makeExecutable(ctx.localFpcalc);
-      notify({ type: 'download-complete', item: 'fpcalc' });
+        makeExecutable(ctx.localFpcalc);
+        notify({ type: 'download-complete', item: 'fpcalc' });
+      })());
     }
+
+    await Promise.all(setupTasks);
 
     notify({ type: 'all-ready' });
     ctx.saveSettingsInternal({ firstRunComplete: true });
@@ -443,40 +463,77 @@ function fetchLatestReleaseTag(repo) {
       },
       timeout: 6000
     };
-    const req = https.get(`https://api.github.com/repos/${repo}/releases/latest`, options, (res) => {
-      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        https.get(res.headers.location, options, (res2) => {
-          let body = '';
-          res2.on('data', chunk => body += chunk);
-          res2.on('end', () => {
-            try {
-              const data = JSON.parse(body);
-              resolve(data.tag_name || null);
-            } catch { resolve(null); }
-          });
-        }).on('error', () => resolve(null));
-        return;
-      }
-      let body = '';
-      res.on('data', chunk => body += chunk);
-      res.on('end', () => {
-        try {
-          const data = JSON.parse(body);
-          resolve(data.tag_name || null);
-        } catch { resolve(null); }
+    const fetchUrl = (targetUrl, redirects = 0) => {
+      const req = https.get(targetUrl, options, (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          res.resume();
+          if (redirects >= 5) {
+            resolve(null);
+            return;
+          }
+          try {
+            fetchUrl(new URL(res.headers.location, targetUrl).href, redirects + 1);
+          } catch {
+            resolve(null);
+          }
+          return;
+        }
+        if (res.statusCode !== 200) {
+          res.resume();
+          resolve(null);
+          return;
+        }
+        let body = '';
+        res.on('data', (chunk) => { body += chunk; });
+        res.on('end', () => {
+          try {
+            const data = JSON.parse(body);
+            resolve(data.tag_name || null);
+          } catch { resolve(null); }
+        });
       });
-    });
-    req.on('error', () => resolve(null));
-    req.on('timeout', () => { req.destroy(); resolve(null); });
+      req.on('error', () => resolve(null));
+      req.on('timeout', () => { req.destroy(); resolve(null); });
+    };
+    fetchUrl(`https://api.github.com/repos/${repo}/releases/latest`);
   });
 }
 
+let ffmpegVersionCache = null; // { key, info: Promise }
+
+function invalidateFfmpegVersionCache() {
+  ffmpegVersionCache = null;
+}
+
+function ffmpegVersionCacheKey() {
+  try {
+    const stat = fs.statSync(ctx.localFfmpeg);
+    return `local:${stat.mtimeMs}:${stat.size}`;
+  } catch {
+    return `path:${Math.floor(Date.now() / 60000)}`;
+  }
+}
+
 async function getFfmpegVersionInfo() {
+  const key = ffmpegVersionCacheKey();
+  if (!ffmpegVersionCache || ffmpegVersionCache.key !== key) {
+    ffmpegVersionCache = { key, info: readFfmpegVersionInfo() };
+  }
+  const current = ffmpegVersionCache;
+  const info = await current.info.catch((err) => {
+    if (ffmpegVersionCache === current) ffmpegVersionCache = null;
+    throw err;
+  });
+  if (!info.available && ffmpegVersionCache === current) ffmpegVersionCache = null;
+  return info;
+}
+
+async function readFfmpegVersionInfo() {
   const localExists = fs.existsSync(ctx.localFfmpeg);
   const ffmpegPath = ctx.getFfmpegPath();
 
   return new Promise((resolve) => {
-    const proc = spawn(ffmpegPath, ['-version']);
+    const proc = spawn(ffmpegPath, ['-version'], { windowsHide: true });
     let stdout = '';
     let stderr = '';
     let settled = false;
@@ -495,7 +552,7 @@ async function getFfmpegVersionInfo() {
       const version = match ? match[1].trim() : '';
       const available = !!version;
 
-      if (available) {
+      if (available && version !== ctx.settings.ffmpegInstalledVersion) {
         ctx.saveSettingsInternal({ ffmpegInstalledVersion: version });
       }
 
@@ -516,14 +573,14 @@ async function getFfmpegVersionInfo() {
 
 let activeFfmpegUpdatePromise = null;
 
-async function updateFfmpeg(win, { onProgress, silent = false } = {}) {
+async function updateFfmpeg(win, { onProgress, silent = false, targetVersion = null } = {}) {
   if (activeFfmpegUpdatePromise) {
     return await activeFfmpegUpdatePromise;
   }
 
   activeFfmpegUpdatePromise = (async () => {
-    const latestTag = (await fetchLatestReleaseTag('ffbinaries/ffbinaries-prebuilt')) || 'v6.1';
-    const cleanVersion = latestTag.replace(/^v/, '');
+    const latestTag = targetVersion || (await fetchLatestReleaseTag('ffbinaries/ffbinaries-prebuilt')) || 'v6.1';
+    const cleanVersion = String(latestTag).replace(/^v/, '');
     const downloadUrl = getFfmpegDownloadUrl(cleanVersion);
 
     if (!fs.existsSync(ctx.localBinDir)) {
@@ -611,7 +668,7 @@ function isComparableVersion(v) {
 
 async function getSystemFfmpegVersion() {
   return new Promise((resolve) => {
-    const proc = spawn('ffmpeg', ['-version']);
+    const proc = spawn('ffmpeg', ['-version'], { windowsHide: true });
     let stdout = '';
     let stderr = '';
     let settled = false;
@@ -658,7 +715,16 @@ async function checkFfmpegUpdate(win, { force = false, silent = false } = {}) {
         isComparableVersion(current.version) &&
         compareVersions(sysVersion, current.version) > 0
       ) {
-        fs.unlinkSync(ctx.localFfmpeg);
+        const oldBackup = `${ctx.localFfmpeg}.old_${Date.now()}`;
+        try {
+          fs.renameSync(ctx.localFfmpeg, oldBackup);
+          try { fs.unlinkSync(oldBackup); } catch {}
+        } catch {
+          fs.unlinkSync(ctx.localFfmpeg);
+        }
+        invalidateFfmpegVersionCache();
+        if (typeof ctx.invalidateCompressCapabilities === 'function') ctx.invalidateCompressCapabilities();
+        if (typeof ctx.cleanupOldBinaries === 'function') ctx.cleanupOldBinaries(ctx.localBinDir);
         const reverted = await getFfmpegVersionInfo();
         const res = {
           item: 'ffmpeg',
@@ -749,7 +815,7 @@ async function checkFfmpegUpdate(win, { force = false, silent = false } = {}) {
 
   // If targetVersion is strictly newer than current, OR FFmpeg is not available:
   try {
-    const updated = await updateFfmpeg(win, { silent });
+    const updated = await updateFfmpeg(win, { silent, targetVersion });
     const res = {
       item: 'ffmpeg',
       status: 'updated',
@@ -809,54 +875,59 @@ async function checkAndUpdateAllDependencies(win, { silent = false, force = fals
       });
     }
 
-    let ytDlpResult = null;
-    try {
-      if (force) {
-        const forceRes = await ctx.forceUpdateYtDlp(win, ctx.settings.ytDlpChannel, { silent: false });
-        ytDlpResult = {
-          item: 'yt-dlp',
-          status: forceRes?.ok ? 'updated' : 'error',
-          channel: forceRes?.channel || ctx.settings.ytDlpChannel,
-          version: forceRes?.version,
-          message: forceRes?.message || 'yt-dlp updated'
-        };
-      } else {
-        ytDlpResult = await ctx.checkUpdates(win);
-      }
-    } catch (err) {
-      ytDlpResult = {
-        item: 'yt-dlp',
-        status: 'error',
-        message: `yt-dlp check failed: ${err.message}`
-      };
-    }
-
-    if (win && !win.isDestroyed()) {
-      win.webContents.send('dependency-update-status', {
-        phase: 'progress',
-        item: 'yt-dlp',
-        result: ytDlpResult
-      });
-    }
-
-    let ffmpegResult = null;
-    try {
-      ffmpegResult = await checkFfmpegUpdate(win, { force, silent });
-    } catch (err) {
-      ffmpegResult = {
-        item: 'ffmpeg',
-        status: 'error',
-        message: `FFmpeg check failed: ${err.message}`
-      };
-    }
-
-    if (win && !win.isDestroyed()) {
-      win.webContents.send('dependency-update-status', {
-        phase: 'progress',
-        item: 'ffmpeg',
-        result: ffmpegResult
-      });
-    }
+    const [ytDlpResult, ffmpegResult] = await Promise.all([
+      (async () => {
+        let res = null;
+        try {
+          if (force) {
+            const forceRes = await ctx.forceUpdateYtDlp(win, ctx.settings.ytDlpChannel, { silent: false });
+            res = {
+              item: 'yt-dlp',
+              status: forceRes?.ok ? 'updated' : 'error',
+              channel: forceRes?.channel || ctx.settings.ytDlpChannel,
+              version: forceRes?.version,
+              message: forceRes?.message || 'yt-dlp updated'
+            };
+          } else {
+            res = await ctx.checkUpdates(win);
+          }
+        } catch (err) {
+          res = {
+            item: 'yt-dlp',
+            status: 'error',
+            message: `yt-dlp check failed: ${err.message}`
+          };
+        }
+        if (win && !win.isDestroyed()) {
+          win.webContents.send('dependency-update-status', {
+            phase: 'progress',
+            item: 'yt-dlp',
+            result: res
+          });
+        }
+        return res;
+      })(),
+      (async () => {
+        let res = null;
+        try {
+          res = await checkFfmpegUpdate(win, { force, silent });
+        } catch (err) {
+          res = {
+            item: 'ffmpeg',
+            status: 'error',
+            message: `FFmpeg check failed: ${err.message}`
+          };
+        }
+        if (win && !win.isDestroyed()) {
+          win.webContents.send('dependency-update-status', {
+            phase: 'progress',
+            item: 'ffmpeg',
+            result: res
+          });
+        }
+        return res;
+      })()
+    ]);
 
     const nowIso = new Date().toISOString();
     ctx.saveSettingsInternal({ lastUpdateCheck: nowIso });
@@ -913,6 +984,7 @@ ctx.getDependencyUrls = getDependencyUrls;
 ctx.getFfmpegDownloadUrl = getFfmpegDownloadUrl;
 ctx.fetchLatestReleaseTag = fetchLatestReleaseTag;
 ctx.getFfmpegVersionInfo = getFfmpegVersionInfo;
+ctx.invalidateFfmpegVersionCache = invalidateFfmpegVersionCache;
 ctx.downloadFile = downloadFile;
 ctx.extractZip = extractZip;
 ctx.installFfmpegArchive = installFfmpegArchive;
