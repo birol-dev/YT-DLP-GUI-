@@ -119,6 +119,7 @@ nav .nav-btn {
 
 .content-wrapper {
   flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -274,6 +275,7 @@ option {
 
 .status-terminal {
   height: 160px;
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   position: relative;
@@ -2105,6 +2107,7 @@ option {
 
 /* Active Download In-Progress Card */
 .active-download-card {
+  flex-shrink: 0;
   background: hsl(var(--card));
   border: 1px solid hsl(var(--border));
   border-radius: var(--radius);
@@ -2125,6 +2128,65 @@ option {
   background: linear-gradient(90deg, hsl(var(--primary)), hsl(var(--primary) / 0.4), hsl(var(--primary)));
   background-size: 200% 100%;
   animation: shimmerBorder 2s linear infinite;
+}
+
+.active-download-card.is-completed {
+  border-color: rgba(34, 197, 94, 0.45);
+}
+
+.active-download-card.is-completed::before {
+  background: #22c55e;
+  animation: none;
+}
+
+.active-download-card.is-completed .active-download-icon-box {
+  background-color: rgba(34, 197, 94, 0.14);
+  color: #22c55e;
+}
+
+.active-download-card.is-completed .active-download-percent {
+  color: #22c55e;
+}
+
+.active-download-card.is-completed #progress-fill {
+  background-color: #22c55e !important;
+}
+
+.active-download-card.is-error {
+  border-color: rgba(239, 68, 68, 0.45);
+}
+
+.active-download-card.is-error::before {
+  background: #ef4444;
+  animation: none;
+}
+
+.active-download-card.is-error .active-download-icon-box {
+  background-color: rgba(239, 68, 68, 0.14);
+  color: #ef4444;
+}
+
+.active-download-card.is-error .active-download-percent {
+  color: #ef4444;
+}
+
+.active-download-card.is-error #progress-fill {
+  background-color: #ef4444 !important;
+}
+
+.active-download-card.is-indeterminate #progress-fill {
+  width: 38% !important;
+  transition: none !important;
+  animation: progressIndeterminate 1.4s ease-in-out infinite;
+}
+
+@keyframes progressIndeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(270%); }
+}
+
+#progress-fill.no-transition {
+  transition: none !important;
 }
 
 @keyframes shimmerBorder {
@@ -2160,6 +2222,16 @@ option {
   border: 1px solid hsl(var(--border));
 }
 
+.active-download-thumb-wrap.is-draggable {
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.active-download-thumb-wrap.is-draggable:active {
+  cursor: grabbing;
+}
+
 .active-download-thumb-img {
   width: 100%;
   height: 100%;
@@ -2167,6 +2239,8 @@ option {
 }
 
 .active-download-icon-box {
+  width: 100%;
+  height: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2179,6 +2253,13 @@ option {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.active-download-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
 .active-download-badge {
@@ -2194,9 +2275,15 @@ option {
   color: hsl(var(--primary));
   border: 1px solid hsl(var(--primary) / 0.3);
   flex-shrink: 0;
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .active-download-title {
+  min-width: 0;
+  flex: 1;
   font-size: 0.85rem;
   font-weight: 600;
   color: hsl(var(--foreground));
@@ -2209,24 +2296,101 @@ option {
   display: flex;
   align-items: center;
   gap: 0.5rem;
+  min-width: 0;
   font-size: 0.75rem;
   color: hsl(var(--muted-foreground));
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .active-download-phase {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: hsl(var(--muted-foreground));
 }
 
 .active-download-stats {
+  flex-shrink: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 0.72rem;
   color: hsl(var(--foreground) / 0.85);
   background: hsl(var(--muted) / 0.6);
   padding: 1px 6px;
   border-radius: 4px;
+}
+
+.active-download-actions-wrap {
+  flex-shrink: 0;
+}
+
+.active-download-complete-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.active-download-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-size: 0.75rem;
+  font-weight: 500;
+  height: 1.75rem;
+  padding: 0 0.65rem;
+  background-color: hsl(var(--secondary));
+  color: hsl(var(--secondary-foreground));
+  border: 1px solid hsl(var(--border));
+  border-radius: calc(var(--radius) - 3px);
+  cursor: pointer;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+
+.active-download-action-btn:hover {
+  background-color: hsl(var(--muted));
+  color: hsl(var(--foreground));
+}
+
+.active-download-action-btn.primary {
+  background-color: hsl(var(--primary));
+  color: hsl(var(--primary-foreground));
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.active-download-action-btn.primary:hover {
+  background-color: hsl(var(--primary) / 0.9);
+}
+
+.active-download-action-btn.is-copied,
+.active-download-action-btn.is-copied:hover {
+  color: #22c55e;
+  border-color: rgba(34, 197, 94, 0.45);
+  background-color: rgba(34, 197, 94, 0.12);
+  font-weight: 600;
+}
+
+.active-download-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  color: hsl(var(--muted-foreground));
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.active-download-dismiss:hover {
+  background-color: hsl(var(--muted));
+  color: hsl(var(--foreground));
 }
 
 .active-download-percent-wrap {
@@ -2251,7 +2415,11 @@ option {
 }
 
 /* Performance Optimizations: Hardware containment & GPU acceleration */
-#progress-fill,
+#progress-fill {
+  contain: layout paint;
+  will-change: width, transform;
+}
+
 #divider-progress-fill,
 #dep-progress-fill,
 #onboarding-dep-progress-fill,

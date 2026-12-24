@@ -31,6 +31,16 @@ export function extractVideoId(url) {
 // every finished download, so the previous file's handlers must be removed before binding the new one.
 const thumbnailBindings = new WeakMap();
 
+export function unbindRecentThumbnailActions(dragEl) {
+  if (!dragEl) return;
+  const previous = thumbnailBindings.get(dragEl);
+  if (previous) {
+    previous.abort();
+    thumbnailBindings.delete(dragEl);
+  }
+  dragEl.removeAttribute('draggable');
+}
+
 export function bindRecentThumbnailActions(dragEl, filePath) {
   const previous = thumbnailBindings.get(dragEl);
   if (previous) previous.abort();

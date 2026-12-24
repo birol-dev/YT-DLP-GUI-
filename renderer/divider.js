@@ -135,7 +135,13 @@ if (btnDividerLoad) {
     
     const quality = dividerQualitySelect.value;
     isDividerImporting = true;
-    startDownloadIndicator('Downloading YouTube video source...');
+    startDownloadIndicator('Downloading YouTube video source...', {
+      owner: 'divider',
+      type: 'divider-import',
+      url,
+      badge: 'DIVIDER • IMPORT',
+      title: url
+    });
     window.electronAPI.dividerImportUrl({ url, quality });
   });
 }
@@ -622,7 +628,12 @@ if (btnDivideVideo) {
     
     isDividing = true;
     btnDividerOpenFolder.style.display = 'none';
-    startDownloadIndicator(`Dividing video using ${dividerMode.toUpperCase()} mode...`);
+    startDownloadIndicator(`Dividing video using ${dividerMode.toUpperCase()} mode...`, {
+      owner: 'divider',
+      type: 'divide',
+      badge: `DIVIDER • ${dividerMode.toUpperCase()}`,
+      title: (dividerVideoTitle && dividerVideoTitle.textContent ? dividerVideoTitle.textContent.trim() : '') || 'Video'
+    });
     
     window.electronAPI.divideVideo({
       inputPath: dividerSourcePath,
@@ -669,33 +680,30 @@ window.electronAPI.onDividerImportComplete(async (data) => {
 });
 
 window.electronAPI.onDivideStatus((status) => {
-  const currentTab = document.querySelector('.nav-btn.active').dataset.tab;
-  if (currentTab === 'divider-tab') {
-    const statusText = document.getElementById('divider-progress-status-text');
-    if (statusText) statusText.textContent = status;
-  } else {
-    const statusText = document.getElementById('progress-status-text');
-    if (statusText) statusText.textContent = status;
+  const divStatusText = document.getElementById('divider-progress-status-text');
+  if (divStatusText) divStatusText.textContent = status;
+  const statusText = document.getElementById('progress-status-text');
+  if (statusText) {
+    statusText.textContent = status;
+    statusText.title = status;
   }
+  state.activeDownloadInfo.phase = status;
 });
 
 window.electronAPI.onDivideProgress((progress) => {
-  const currentTab = document.querySelector('.nav-btn.active').dataset.tab;
-  if (currentTab === 'divider-tab') {
-    const fill = document.getElementById('divider-progress-fill');
-    const percentText = document.getElementById('divider-progress-percent-text');
-    if (fill && percentText) {
-      fill.style.width = `${progress}%`;
-      percentText.textContent = `${progress}%`;
-    }
-  } else {
-    const fill = document.getElementById('progress-fill');
-    const percentText = document.getElementById('progress-percent-text');
-    if (fill && percentText) {
-      fill.style.width = `${progress}%`;
-      percentText.textContent = `${progress}%`;
-    }
+  const divFill = document.getElementById('divider-progress-fill');
+  const divPercentText = document.getElementById('divider-progress-percent-text');
+  if (divFill && divPercentText) {
+    divFill.style.width = `${progress}%`;
+    divPercentText.textContent = `${progress}%`;
   }
+  const fill = document.getElementById('progress-fill');
+  const percentText = document.getElementById('progress-percent-text');
+  if (fill && percentText) {
+    fill.style.width = `${progress}%`;
+    percentText.textContent = `${progress}%`;
+  }
+  state.activeDownloadInfo.percent = progress;
 });
 
 window.electronAPI.onDivideComplete((data) => {

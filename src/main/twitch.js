@@ -141,6 +141,8 @@ ipcMain.on('download-twitch-vod', async (event, payload) => {
   ctx.registerYtDlpProcess(ytProcess);
   const throttledProgress = ctx.createThrottledProgressSender(win, 'download-progress', 50);
   let finalPath = '';
+  let wroteFile = false;
+  let alreadyExisted = false;
   let stderrTail = '';
   let settled = false;
 
@@ -149,9 +151,15 @@ ipcMain.on('download-twitch-vod', async (event, payload) => {
     if (!line) return;
 
     const destMatch = line.match(/Destination:\s*(.+)/);
-    if (destMatch && !ctx.isTemporaryDownloadPath(destMatch[1])) finalPath = destMatch[1].trim();
+    if (destMatch) {
+      wroteFile = true;
+      if (!ctx.isTemporaryDownloadPath(destMatch[1])) finalPath = destMatch[1].trim();
+    }
     const existMatch = line.match(/\[download\]\s+(.+)\s+has already been downloaded/);
-    if (existMatch) finalPath = existMatch[1].trim();
+    if (existMatch) {
+      alreadyExisted = true;
+      finalPath = existMatch[1].trim();
+    }
 
     if (range.isSection) {
       // FFmpeg does the fetching for sections: translate its stats and drop its chatter
@@ -202,6 +210,7 @@ ipcMain.on('download-twitch-vod', async (event, payload) => {
         url: built.url,
         status: 'Success',
         filePath: finalPath,
+        alreadyExisted: alreadyExisted && !wroteFile,
         thumbnail: typeof data.thumbnail === 'string' ? data.thumbnail : ''
       });
       if (ctx.settings.autoOpenFolder && finalPath) {

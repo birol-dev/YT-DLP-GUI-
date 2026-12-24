@@ -1,4 +1,5 @@
 import { getPlaceholderBounds } from './browser.js';
+import { syncActiveDownloadVisibility } from './download.js';
 
 // Tab switching logic
 const navBtns = document.querySelectorAll('.nav-btn');
@@ -6,19 +7,15 @@ const tabContents = document.querySelectorAll('.tab-content');
 
 export function updateTerminalVisibility(tabId) {
   const terminalEl = document.querySelector('.status-terminal');
-  const progressEl = document.getElementById('download-progress-container');
   
   if (terminalEl) {
     if (tabId === 'settings-tab' || tabId === 'divider-tab' || tabId === 'musicfinder-tab' || tabId === 'browser-tab' || tabId === 'gif-tab' || tabId === 'compress-tab') {
       terminalEl.style.display = 'none';
-      if (progressEl) progressEl.style.display = 'none';
     } else {
       terminalEl.style.display = 'flex';
-      if (progressEl && progressEl.classList.contains('active')) {
-        progressEl.style.display = 'block';
-      }
     }
   }
+  syncActiveDownloadVisibility(tabId);
 }
 
 navBtns.forEach(btn => {

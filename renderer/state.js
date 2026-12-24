@@ -8,9 +8,14 @@ export const state = {
     totalItems: 1,
     itemPercent: 0,
     itemTitle: '',
-    playlistTitle: ''
+    playlistTitle: '',
+    streamIndex: 0,
+    sawPostProcess: false
   },
   activeDownloadInfo: {
+    status: 'idle',
+    owner: 'download',
+    indeterminate: false,
     url: '',
     type: 'video',
     quality: '',
@@ -21,7 +26,11 @@ export const state = {
     speed: '',
     eta: '',
     size: '',
-    percent: 0
+    percent: 0,
+    filePath: '',
+    alreadyExisted: false,
+    errorMessage: '',
+    targetKey: 'video'
   },
   currentSettings: {},
   selectedAccent: 'default',

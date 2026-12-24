@@ -1,4 +1,4 @@
-import { appendLog, startDownloadIndicator } from './download.js';
+import { appendLog, hideDownloadCompleteCard, startDownloadIndicator } from './download.js';
 import { state } from './state.js';
 import { secondsToHHMMSS } from './time.js';
 import { escapeHtml, safeHttpUrl } from './html.js';
@@ -258,23 +258,46 @@ ${buildSnifferBadgesHtml(media)}
           }
           
           if (domain.includes('instagram.com')) {
-            startDownloadIndicator('Downloading Instagram video...');
+            hideDownloadCompleteCard('instagram');
+            startDownloadIndicator('Downloading Instagram video...', {
+              url: pageUrl,
+              type: 'ig-video',
+              badge: `INSTAGRAM • ${(state.currentSettings.videoFormat || 'mp4').toUpperCase()}`,
+              title: media.title || pageUrl
+            });
             window.electronAPI.downloadInstagram({ url: pageUrl, format: 'video' });
+            const igBtn = document.querySelector('.nav-btn[data-tab="instagram-tab"]');
+            if (igBtn) igBtn.click();
           } else {
-            startDownloadIndicator('Downloading video...');
-            window.electronAPI.downloadVideo({ url: pageUrl, quality: state.currentSettings.defaultQuality || '1080' });
+            hideDownloadCompleteCard('video');
+            const quality = state.currentSettings.defaultQuality || '1080';
+            startDownloadIndicator('Downloading video...', {
+              url: pageUrl,
+              type: 'video',
+              quality,
+              badge: `VIDEO • ${quality}P ${(state.currentSettings.videoFormat || 'mp4').toUpperCase()}`,
+              title: media.title || pageUrl
+            });
+            window.electronAPI.downloadVideo({ url: pageUrl, quality });
+            const downloadsBtn = document.querySelector('.nav-btn[data-tab="video-tab"]');
+            if (downloadsBtn) downloadsBtn.click();
           }
-          
-          const downloadsBtn = document.querySelector('.nav-btn[data-tab="video-tab"]');
-          if (downloadsBtn) downloadsBtn.click();
         } else {
           if (state.isDownloading) {
             alert('A download is already in progress. Please wait for the current download to finish!');
             appendLog('[⚠️ Warning] A download is already in progress. Concurrent downloads are disabled.', 'log-warn');
             return;
           }
-          
-          startDownloadIndicator('Downloading media stream...');
+
+          const isAudioStream = Boolean(media.contentType && media.contentType.toLowerCase().startsWith('audio/'));
+          const streamTarget = isAudioStream ? 'audio' : 'video';
+          hideDownloadCompleteCard(streamTarget);
+          startDownloadIndicator('Downloading media stream...', {
+            url: media.url,
+            type: isAudioStream ? 'stream-audio' : 'stream-video',
+            badge: isAudioStream ? 'STREAM • AUDIO' : 'STREAM • VIDEO',
+            title: media.title || media.url
+          });
           window.electronAPI.downloadMediaStream({
             url: media.url,
             title: media.title,
@@ -282,8 +305,8 @@ ${buildSnifferBadgesHtml(media)}
             pageUrl: media.pageUrl || (browserAddressBar ? browserAddressBar.value.trim() : '')
           });
           
-          const downloadsBtn = document.querySelector('.nav-btn[data-tab="video-tab"]');
-          if (downloadsBtn) downloadsBtn.click();
+          const targetBtn = document.querySelector(`.nav-btn[data-tab="${isAudioStream ? 'audio-tab' : 'video-tab'}"]`);
+          if (targetBtn) targetBtn.click();
         }
       });
     }

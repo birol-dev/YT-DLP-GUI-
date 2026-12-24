@@ -453,7 +453,8 @@ export function startClipperDownload(format) {
     url,
     type: 'clip',
     badge: `CLIP • ${format.toUpperCase()} (${startStr} - ${endStr})`,
-    title: url
+    title: (clipperTitle && clipperTitle.textContent ? clipperTitle.textContent.trim() : '') || url,
+    thumbnail: (clipperThumbnail && clipperThumbnail.src) ? clipperThumbnail.src : ''
   });
   window.electronAPI.downloadClip({ url, quality, startTime: startStr, endTime: endStr, format });
 }

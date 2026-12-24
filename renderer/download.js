@@ -1,7 +1,30 @@
+import {
+  cleanDestinationTitle,
+  formatCompleteBadge,
+  formatErrorSummary,
+  parseYtDlpProgressChunk,
+  resolveCompleteCardTarget
+} from './download-helpers.js';
 import { escapeHtml } from './html.js';
-import { bindRecentThumbnailActions, extractVideoId, saveRecent } from './recents.js';
+import {
+  bindRecentThumbnailActions,
+  extractVideoId,
+  saveRecent,
+  unbindRecentThumbnailActions
+} from './recents.js';
 import { playSuccessChime } from './settings.js';
 import { state } from './state.js';
+
+const SPINNER_ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="animate-spin-slow"><circle cx="12" cy="12" r="9" stroke-opacity="0.22"/><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>';
+const COMPLETED_ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>';
+const ERROR_ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>';
+
+let downloadGeneration = 0;
+let currentActiveThumbSrc = '';
+let isUserCancelling = false;
+let pendingProgressRafId = 0;
+let pendingProgressPercent = 0;
+let pendingProgressIsDivider = false;
 
 export function resetDownloadProgressState() {
   state.downloadProgressState = {
@@ -10,12 +33,17 @@ export function resetDownloadProgressState() {
     totalItems: 1,
     itemPercent: 0,
     itemTitle: '',
-    playlistTitle: ''
+    playlistTitle: '',
+    streamIndex: 0,
+    sawPostProcess: false
   };
 }
 
 export function resetActiveDownloadInfo() {
   state.activeDownloadInfo = {
+    status: 'idle',
+    owner: 'download',
+    indeterminate: false,
     url: '',
     type: 'video',
     quality: '',
@@ -26,8 +54,60 @@ export function resetActiveDownloadInfo() {
     speed: '',
     eta: '',
     size: '',
-    percent: 0
+    percent: 0,
+    filePath: '',
+    alreadyExisted: false,
+    errorMessage: '',
+    targetKey: 'video'
   };
+}
+
+function cancelPendingProgressRaf() {
+  if (pendingProgressRafId) {
+    cancelAnimationFrame(pendingProgressRafId);
+    pendingProgressRafId = 0;
+  }
+}
+
+function syncBrowserViewIfActive() {
+  const activeTab = document.querySelector('.nav-btn.active')?.dataset.tab;
+  if (activeTab === 'browser-tab') {
+    requestAnimationFrame(() => {
+      window.dispatchEvent(new Event('resize'));
+    });
+  }
+}
+
+export function syncActiveDownloadVisibility(tabId) {
+  const progressEl = document.getElementById('download-progress-container');
+  if (!progressEl) return;
+
+  const activeTab = tabId || document.querySelector('.nav-btn.active')?.dataset.tab;
+  const isActive = progressEl.classList.contains('active') && state.activeDownloadInfo.status !== 'idle';
+  const hiddenForDivider = state.activeDownloadInfo.owner === 'divider' && activeTab === 'divider-tab';
+
+  progressEl.style.display = (isActive && !hiddenForDivider) ? 'block' : 'none';
+  syncBrowserViewIfActive();
+}
+
+function setProgressFillImmediate(fillEl, pct) {
+  if (!fillEl) return;
+  fillEl.classList.add('no-transition');
+  fillEl.style.width = `${pct}%`;
+  void fillEl.offsetWidth;
+  fillEl.classList.remove('no-transition');
+}
+
+function wireActiveThumbnailFallback() {
+  const thumbEl = document.getElementById('active-download-thumb');
+  const iconEl = document.getElementById('active-download-icon');
+  if (thumbEl && !thumbEl.dataset.fallbackWired) {
+    thumbEl.dataset.fallbackWired = '1';
+    thumbEl.addEventListener('error', () => {
+      thumbEl.style.display = 'none';
+      if (iconEl) iconEl.style.display = 'flex';
+    });
+  }
 }
 
 export function updateActiveDownloadBanner() {
@@ -38,23 +118,35 @@ export function updateActiveDownloadBanner() {
   const statsEl = document.getElementById('active-download-stats');
   const phaseEl = document.getElementById('progress-status-text');
 
+  wireActiveThumbnailFallback();
+
   if (badgeEl && state.activeDownloadInfo.badge) {
     badgeEl.textContent = state.activeDownloadInfo.badge;
+    badgeEl.title = state.activeDownloadInfo.badge;
   }
   if (titleEl && state.activeDownloadInfo.title) {
     titleEl.textContent = state.activeDownloadInfo.title;
+    titleEl.title = state.activeDownloadInfo.title;
   }
 
-  // Thumbnail handling
+  // Thumbnail handling without reassigning .src on every 50 ms tick
   const videoId = extractVideoId(state.activeDownloadInfo.url || '');
   const thumbSrc = videoId
     ? `https://img.youtube.com/vi/${videoId}/hqdefault.jpg`
     : (state.activeDownloadInfo.thumbnail || '');
+
   if (thumbSrc && thumbEl && iconEl) {
-    thumbEl.src = thumbSrc;
+    if (thumbSrc !== currentActiveThumbSrc) {
+      currentActiveThumbSrc = thumbSrc;
+      thumbEl.src = thumbSrc;
+    }
     thumbEl.style.display = 'block';
     iconEl.style.display = 'none';
   } else if (thumbEl && iconEl) {
+    if (currentActiveThumbSrc) {
+      currentActiveThumbSrc = '';
+      thumbEl.removeAttribute('src');
+    }
     thumbEl.style.display = 'none';
     iconEl.style.display = 'flex';
   }
@@ -71,11 +163,13 @@ export function updateActiveDownloadBanner() {
       statsEl.style.display = 'inline-block';
     } else {
       statsEl.style.display = 'none';
+      statsEl.textContent = '';
     }
   }
 
   if (phaseEl && state.activeDownloadInfo.phase) {
     phaseEl.textContent = state.activeDownloadInfo.phase;
+    phaseEl.title = state.activeDownloadInfo.phase;
   }
 }
 
@@ -89,17 +183,34 @@ export function isLikelyPlaylistUrl(url) {
 export async function beginMediaDownload({ url, type, quality, statusMsg }) {
   if (state.isDownloading) return false;
   state.isDownloading = true;
+  const gen = ++downloadGeneration;
 
   try {
     resetDownloadProgressState();
     resetActiveDownloadInfo();
 
+    const badge = type === 'video'
+      ? `VIDEO • ${(quality ? quality + 'P ' : '') + (state.currentSettings.videoFormat || 'mp4').toUpperCase()}`
+      : `AUDIO • ${(state.currentSettings.audioFormat || 'mp3').toUpperCase()}`;
+
     let initialStatus = statusMsg;
     let detectedTitle = '';
 
     if (isLikelyPlaylistUrl(url)) {
+      startDownloadIndicator('Checking playlist details...', {
+        preserveProgressState: true,
+        url,
+        type,
+        quality,
+        badge,
+        title: url,
+        indeterminate: true,
+        status: 'preparing'
+      });
+
       try {
         const probe = await window.electronAPI.probePlaylist(url);
+        if (!state.isDownloading || gen !== downloadGeneration) return false;
         if (probe.isPlaylist) {
           state.downloadProgressState.mode = 'playlist';
           state.downloadProgressState.totalItems = probe.playlistCount || 1;
@@ -111,6 +222,7 @@ export async function beginMediaDownload({ url, type, quality, statusMsg }) {
             : `Downloading playlist (${countLabel})...`;
         }
       } catch {
+        if (!state.isDownloading || gen !== downloadGeneration) return false;
         if (isLikelyPlaylistUrl(url)) {
           state.downloadProgressState.mode = 'playlist';
           initialStatus = 'Downloading playlist...';
@@ -118,12 +230,7 @@ export async function beginMediaDownload({ url, type, quality, statusMsg }) {
       }
     }
 
-    // Something reset the download slot while the probe was running (e.g. a channel switch error): abort quietly
-    if (!state.isDownloading) return false;
-
-    const badge = type === 'video'
-      ? `VIDEO • ${(quality ? quality + 'P ' : '') + (state.currentSettings.videoFormat || 'mp4').toUpperCase()}`
-      : `AUDIO • ${(state.currentSettings.audioFormat || 'mp3').toUpperCase()}`;
+    if (!state.isDownloading || gen !== downloadGeneration) return false;
 
     startDownloadIndicator(initialStatus, {
       preserveProgressState: true,
@@ -131,7 +238,9 @@ export async function beginMediaDownload({ url, type, quality, statusMsg }) {
       type,
       quality,
       badge,
-      title: detectedTitle || url
+      title: detectedTitle || url,
+      indeterminate: false,
+      status: 'downloading'
     });
 
     if (type === 'video') {
@@ -164,146 +273,195 @@ export function getProgressElements() {
   return cachedProgressEls;
 }
 
-let pendingProgressRaf = false;
-let pendingProgressPercent = 0;
-let pendingProgressIsDivider = false;
-
 export function updateProgressUI(percentage, isDivider) {
   pendingProgressPercent = percentage;
   pendingProgressIsDivider = isDivider;
 
-  if (!pendingProgressRaf) {
-    pendingProgressRaf = true;
-    requestAnimationFrame(() => {
-      pendingProgressRaf = false;
+  if (!pendingProgressRafId) {
+    pendingProgressRafId = requestAnimationFrame(() => {
+      pendingProgressRafId = 0;
+      if (!state.isDownloading) return;
+
       const els = getProgressElements();
       const isDiv = pendingProgressIsDivider;
-      const pct = pendingProgressPercent;
-      const fill = isDiv ? els.dividerFill : els.fill;
-      const percentText = isDiv ? els.dividerPercentText : els.percentText;
-      const statusText = isDiv ? els.dividerStatusText : els.statusText;
-      const substatusText = els.substatusText;
+      const pct = Math.max(0, Math.min(100, pendingProgressPercent));
 
-      if (!fill || !percentText) return;
-
-      fill.style.width = `${pct}%`;
-      percentText.textContent = `${Math.round(pct)}%`;
-
-      if (isDiv) {
-        if (statusText) {
-          statusText.textContent = pct === 100
+      if (isDiv && els.dividerFill && els.dividerPercentText) {
+        els.dividerFill.style.width = `${pct}%`;
+        els.dividerPercentText.textContent = `${Math.round(pct)}%`;
+        if (els.dividerStatusText) {
+          els.dividerStatusText.textContent = pct === 100
             ? 'Processing and finalizing files...'
             : 'Downloading media...';
         }
-        return;
       }
 
-      if (!statusText) return;
+      if (!els.fill || !els.percentText) return;
+
+      if (!state.activeDownloadInfo.indeterminate) {
+        els.fill.style.width = `${pct}%`;
+        els.percentText.textContent = `${Math.round(pct)}%`;
+      }
+
+      if (!els.statusText) return;
 
       if (state.downloadProgressState.mode === 'playlist' && state.downloadProgressState.totalItems > 1) {
         const { currentItem, totalItems, itemPercent, itemTitle, playlistTitle } = state.downloadProgressState;
-        statusText.textContent = `Downloading playlist (${currentItem}/${totalItems})`;
-        if (substatusText) {
-          substatusText.style.display = 'block';
+        const headerText = `Downloading playlist (${currentItem}/${totalItems})`;
+        state.activeDownloadInfo.phase = headerText;
+        els.statusText.textContent = headerText;
+        els.statusText.title = headerText;
+        if (els.substatusText) {
+          els.substatusText.style.display = 'block';
           const titlePart = itemTitle || playlistTitle || 'Current item';
-          substatusText.textContent = itemPercent >= 100
+          els.substatusText.textContent = itemPercent >= 100
             ? `Item ${currentItem}: ${titlePart} — finalizing...`
             : `Item ${currentItem}: ${titlePart} — ${Math.round(itemPercent)}%`;
         }
         return;
       }
 
-      if (substatusText) substatusText.style.display = 'none';
+      if (els.substatusText) els.substatusText.style.display = 'none';
 
-      if (pct === 100) {
+      if (state.downloadProgressState.sawPostProcess) {
+        return;
+      }
+
+      if (pct >= 100) {
         state.activeDownloadInfo.phase = 'Processing and finalizing files...';
-        statusText.textContent = 'Processing and finalizing files...';
+        els.statusText.textContent = 'Processing and finalizing files...';
+        els.statusText.title = state.activeDownloadInfo.phase;
       } else if (!state.activeDownloadInfo.phase || state.activeDownloadInfo.phase.includes('Connecting')) {
         state.activeDownloadInfo.phase = 'Downloading media stream...';
-        statusText.textContent = 'Downloading media stream...';
+        els.statusText.textContent = 'Downloading media stream...';
+        els.statusText.title = state.activeDownloadInfo.phase;
       }
     });
   }
 }
 
 export function parseDownloadProgressOutput(progress) {
-  const itemMatch = progress.match(/Downloading item\s+(\d+)\s+of\s+(\d+)/i);
-  if (itemMatch) {
+  if (!state.isDownloading) return;
+
+  const parsed = parseYtDlpProgressChunk(progress);
+  let shouldUpdateProgressUI = false;
+
+  if (parsed.playlistItem) {
     state.downloadProgressState.mode = 'playlist';
-    state.downloadProgressState.currentItem = parseInt(itemMatch[1], 10);
-    state.downloadProgressState.totalItems = parseInt(itemMatch[2], 10);
+    state.downloadProgressState.currentItem = parsed.playlistItem.currentItem;
+    state.downloadProgressState.totalItems = parsed.playlistItem.totalItems;
     state.downloadProgressState.itemPercent = 0;
+    state.downloadProgressState.streamIndex = 0;
+    state.downloadProgressState.sawPostProcess = false;
+    shouldUpdateProgressUI = true;
   }
 
-  const destMatch = progress.match(/(?:Destination|\[download\] Destination):\s*(.+)/i);
-  if (destMatch) {
-    const dest = destMatch[1].trim();
-    const fileName = dest.split(/[/\\]/).pop().replace(/\.[^.]+$/, '');
-    if (fileName) {
-      state.downloadProgressState.itemTitle = fileName;
-      state.activeDownloadInfo.title = fileName;
-      updateActiveDownloadBanner();
+  if (parsed.streamStarted) {
+    state.downloadProgressState.streamIndex += 1;
+    state.activeDownloadInfo.size = '';
+    state.activeDownloadInfo.speed = '';
+    state.activeDownloadInfo.eta = '';
+
+    // Two-stream YouTube downloads (video + audio) start a second stream after the first hits 100%:
+    // snap the bar to 0 immediately instead of animating backwards from 100% -> 0%.
+    if (state.downloadProgressState.streamIndex > 1 && state.downloadProgressState.mode !== 'playlist') {
+      state.downloadProgressState.itemPercent = 0;
+      state.activeDownloadInfo.percent = 0;
+      setProgressFillImmediate(document.getElementById('progress-fill'), 0);
+      const percentText = document.getElementById('progress-percent-text');
+      if (percentText && !state.activeDownloadInfo.indeterminate) {
+        percentText.textContent = '0%';
+      }
     }
   }
 
-  // Parse yt-dlp download stats: "[download]  45.2% of ~  85.40MiB at    4.25MiB/s ETA 00:11"
-  const statsMatch = progress.match(/\[download\]\s+([0-9.]+)%(?:\s+of\s+~?\s*([0-9.]+\s*[A-Za-z]+))?(?:\s+at\s+([0-9.]+\s*[A-Za-z/]+))?(?:\s+ETA\s+([0-9:]+))?/i);
-  if (statsMatch) {
-    const percent = parseFloat(statsMatch[1]);
-    const size = statsMatch[2] ? statsMatch[2].trim() : '';
-    const speed = statsMatch[3] ? statsMatch[3].trim() : '';
-    const eta = statsMatch[4] ? statsMatch[4].trim() : '';
+  if (parsed.title) {
+    state.downloadProgressState.itemTitle = parsed.title;
+    state.activeDownloadInfo.title = parsed.title;
+  }
+
+  if (parsed.alreadyDownloaded) {
+    state.activeDownloadInfo.phase = 'File already exists — verifying...';
+  }
+
+  if (parsed.copiedTime) {
+    state.activeDownloadInfo.indeterminate = true;
+    state.activeDownloadInfo.size = parsed.copiedTime;
+    state.activeDownloadInfo.speed = '';
+    state.activeDownloadInfo.eta = '';
+    state.activeDownloadInfo.phase = `Recording live/unknown stream (${parsed.copiedTime})...`;
+    const progressEl = document.getElementById('download-progress-container');
+    if (progressEl) progressEl.classList.add('is-indeterminate');
+    const percentText = document.getElementById('progress-percent-text');
+    if (percentText) percentText.textContent = '...';
+  }
+
+  if (parsed.stats) {
+    const { percent, size, speed, eta, isCompleteLine } = parsed.stats;
+    state.activeDownloadInfo.indeterminate = false;
+    const progressEl = document.getElementById('download-progress-container');
+    if (progressEl) progressEl.classList.remove('is-indeterminate');
 
     if (size) state.activeDownloadInfo.size = size;
-    if (speed) state.activeDownloadInfo.speed = speed;
-    if (eta) state.activeDownloadInfo.eta = eta;
+    state.activeDownloadInfo.speed = speed;
+    state.activeDownloadInfo.eta = isCompleteLine ? '' : eta;
 
     state.downloadProgressState.itemPercent = percent;
     state.activeDownloadInfo.percent = percent;
+    state.downloadProgressState.sawPostProcess = false;
 
-    if (percent < 100) {
+    if (state.downloadProgressState.mode === 'playlist' && state.downloadProgressState.totalItems > 1) {
+      state.activeDownloadInfo.phase = `Downloading playlist (${state.downloadProgressState.currentItem}/${state.downloadProgressState.totalItems})`;
+    } else if (percent < 100) {
       state.activeDownloadInfo.phase = 'Downloading media stream...';
     } else {
       state.activeDownloadInfo.phase = 'Processing and finalizing...';
     }
 
-    updateActiveDownloadBanner();
-
-    const currentTab = document.querySelector('.nav-btn.active')?.dataset.tab;
-    const isDivider = currentTab === 'divider-tab';
-
-    let displayPercent = percent;
-    if (state.downloadProgressState.mode === 'playlist' && state.downloadProgressState.totalItems > 1) {
-      const { currentItem, totalItems } = state.downloadProgressState;
-      displayPercent = ((currentItem - 1) + percent / 100) / totalItems * 100;
-    }
-
-    updateProgressUI(displayPercent, isDivider);
-    return;
+    shouldUpdateProgressUI = true;
   }
 
-  if (progress.includes('[Merger]')) {
-    state.activeDownloadInfo.phase = 'Merging video and audio streams...';
-    updateActiveDownloadBanner();
-  } else if (progress.includes('[ExtractAudio]')) {
-    state.activeDownloadInfo.phase = 'Extracting audio track...';
-    updateActiveDownloadBanner();
-  } else if (progress.includes('[VideoConvertor]')) {
-    state.activeDownloadInfo.phase = 'Converting video format...';
-    updateActiveDownloadBanner();
+  if (parsed.phase) {
+    state.downloadProgressState.sawPostProcess = true;
+    state.activeDownloadInfo.status = 'processing';
+    state.activeDownloadInfo.phase = parsed.phase;
+    state.activeDownloadInfo.speed = '';
+    state.activeDownloadInfo.eta = '';
+  }
+
+  updateActiveDownloadBanner();
+
+  if (shouldUpdateProgressUI) {
+    let displayPercent = state.downloadProgressState.itemPercent;
+    if (state.downloadProgressState.mode === 'playlist' && state.downloadProgressState.totalItems > 1) {
+      const { currentItem, totalItems } = state.downloadProgressState;
+      displayPercent = ((currentItem - 1) + displayPercent / 100) / totalItems * 100;
+    }
+    updateProgressUI(displayPercent, state.activeDownloadInfo.owner === 'divider');
   }
 }
 
 // Progress Bar Helper Routines
 export function startDownloadIndicator(statusMsg, options = {}) {
+  cancelPendingProgressRaf();
+
   if (!options.preserveProgressState) {
+    downloadGeneration += 1;
     resetDownloadProgressState();
     resetActiveDownloadInfo();
   }
   state.isDownloading = true;
 
+  const currentTab = document.querySelector('.nav-btn.active')?.dataset.tab;
+  const owner = options.owner || (currentTab === 'divider-tab' ? 'divider' : 'download');
+  const indeterminate = Boolean(options.indeterminate || options.type === 'subtitles');
+
+  state.activeDownloadInfo.status = options.status || 'downloading';
+  state.activeDownloadInfo.owner = owner;
+  state.activeDownloadInfo.indeterminate = indeterminate;
   if (options.url) state.activeDownloadInfo.url = options.url;
   if (options.type) state.activeDownloadInfo.type = options.type;
+  if (options.quality) state.activeDownloadInfo.quality = options.quality;
   if (options.badge) state.activeDownloadInfo.badge = options.badge;
   if (options.title) state.activeDownloadInfo.title = options.title;
   if (options.thumbnail) state.activeDownloadInfo.thumbnail = options.thumbnail;
@@ -319,65 +477,293 @@ export function startDownloadIndicator(statusMsg, options = {}) {
   }
 
   if (!state.activeDownloadInfo.badge) {
-    const activeTab = document.querySelector('.nav-btn.active')?.dataset.tab;
-    if (activeTab === 'audio-tab') state.activeDownloadInfo.badge = `AUDIO • ${(state.currentSettings.audioFormat || 'mp3').toUpperCase()}`;
-    else if (activeTab === 'instagram-tab') state.activeDownloadInfo.badge = 'INSTAGRAM';
-    else if (activeTab === 'subtitles-tab') state.activeDownloadInfo.badge = 'SUBTITLES';
-    else if (activeTab === 'clipper-tab') state.activeDownloadInfo.badge = 'CLIP';
-    else if (activeTab === 'twitch-tab') state.activeDownloadInfo.badge = 'TWITCH';
+    if (currentTab === 'audio-tab') state.activeDownloadInfo.badge = `AUDIO • ${(state.currentSettings.audioFormat || 'mp3').toUpperCase()}`;
+    else if (currentTab === 'instagram-tab') state.activeDownloadInfo.badge = 'INSTAGRAM';
+    else if (currentTab === 'subtitles-tab') state.activeDownloadInfo.badge = 'SUBTITLES';
+    else if (currentTab === 'clipper-tab') state.activeDownloadInfo.badge = 'CLIP';
+    else if (currentTab === 'twitch-tab') state.activeDownloadInfo.badge = 'TWITCH';
     else state.activeDownloadInfo.badge = `VIDEO • ${(state.currentSettings.videoFormat || 'mp4').toUpperCase()}`;
   }
 
-  updateActiveDownloadBanner();
-
   const progressEl = document.getElementById('download-progress-container');
-  const currentTab = document.querySelector('.nav-btn.active')?.dataset.tab;
+  const thumbWrap = document.getElementById('active-download-thumb-wrap');
+  const iconEl = document.getElementById('active-download-icon');
+  const fillEl = document.getElementById('progress-fill');
+  const percentText = document.getElementById('progress-percent-text');
+  const statusText = document.getElementById('progress-status-text');
   const substatusText = document.getElementById('progress-substatus-text');
-  
-  if (currentTab === 'divider-tab') {
-    // Show inline divider progress
+  const cancelBtn = document.getElementById('btn-cancel-download');
+  const completeActions = document.getElementById('active-download-complete-actions');
+  const dismissBtn = document.getElementById('btn-active-dismiss');
+
+  if (thumbWrap) {
+    unbindRecentThumbnailActions(thumbWrap);
+    thumbWrap.classList.remove('is-draggable');
+    thumbWrap.title = '';
+  }
+  if (iconEl) iconEl.innerHTML = SPINNER_ICON_SVG;
+  if (cancelBtn) {
+    cancelBtn.style.display = 'inline-flex';
+    cancelBtn.disabled = false;
+  }
+  if (completeActions) completeActions.style.display = 'none';
+  if (dismissBtn) dismissBtn.style.display = 'none';
+
+  if (progressEl) {
+    progressEl.classList.remove('is-completed', 'is-error');
+    progressEl.classList.toggle('is-indeterminate', indeterminate);
+    progressEl.classList.add('active');
+  }
+
+  setProgressFillImmediate(fillEl, 0);
+  if (percentText) percentText.textContent = indeterminate ? '...' : '0%';
+  if (statusText) {
+    statusText.textContent = state.activeDownloadInfo.phase;
+    statusText.title = state.activeDownloadInfo.phase;
+  }
+  if (substatusText) {
+    substatusText.style.display = state.downloadProgressState.mode === 'playlist' ? 'block' : 'none';
+    substatusText.textContent = '';
+  }
+
+  updateActiveDownloadBanner();
+  syncActiveDownloadVisibility(currentTab);
+
+  if (owner === 'divider') {
     const inlineStatus = document.getElementById('divider-inline-status-container');
     const progressBox = document.getElementById('divider-progress-box');
     const resultBox = document.getElementById('divider-result-box');
-    const fill = document.getElementById('divider-progress-fill');
-    const percentText = document.getElementById('divider-progress-percent-text');
-    const statusText = document.getElementById('divider-progress-status-text');
-    
+    const divFill = document.getElementById('divider-progress-fill');
+    const divPercentText = document.getElementById('divider-progress-percent-text');
+    const divStatusText = document.getElementById('divider-progress-status-text');
+
     if (inlineStatus) inlineStatus.style.display = 'block';
     if (progressBox) progressBox.style.display = 'block';
     if (resultBox) resultBox.style.display = 'none';
-    if (fill) fill.style.width = '0%';
-    if (percentText) percentText.textContent = '0%';
-    if (statusText) statusText.textContent = statusMsg;
-    
-    if (progressEl) progressEl.style.display = 'none';
-  } else {
-    if (progressEl) {
-      progressEl.classList.add('active');
-      if (currentTab !== 'settings-tab') {
-        progressEl.style.display = 'block';
-      }
-      document.getElementById('progress-fill').style.width = '0%';
-      document.getElementById('progress-percent-text').textContent = '0%';
-      document.getElementById('progress-status-text').textContent = statusMsg;
-      if (substatusText) {
-        substatusText.style.display = state.downloadProgressState.mode === 'playlist' ? 'block' : 'none';
-        substatusText.textContent = '';
-      }
-    }
+    if (divFill) divFill.style.width = '0%';
+    if (divPercentText) divPercentText.textContent = '0%';
+    if (divStatusText) divStatusText.textContent = statusMsg;
   }
 }
 
+export function completeDownloadIndicator({ type, url, filePath, title, thumbnail, alreadyExisted } = {}) {
+  cancelPendingProgressRaf();
+  state.isDownloading = false;
+
+  const prevInfo = state.activeDownloadInfo || {};
+  const activeTab = document.querySelector('.nav-btn.active')?.dataset.tab;
+  const targetKey = resolveCompleteCardTarget(type, activeTab) || 'video';
+  const effectiveUrl = url || prevInfo.url || '';
+  const effectiveThumb = thumbnail || prevInfo.thumbnail || '';
+
+  let displayTitle = title;
+  if (!displayTitle && filePath) {
+    displayTitle = cleanDestinationTitle(filePath) || filePath.split(/[/\\]/).pop();
+  }
+  if (!displayTitle) {
+    displayTitle = prevInfo.title || effectiveUrl || 'Downloaded Media';
+  }
+
+  state.activeDownloadInfo = {
+    ...prevInfo,
+    status: 'completed',
+    owner: 'download',
+    indeterminate: false,
+    url: effectiveUrl,
+    type: type || prevInfo.type || 'video',
+    badge: formatCompleteBadge(targetKey, type, filePath, state.currentSettings),
+    title: displayTitle,
+    thumbnail: effectiveThumb,
+    phase: alreadyExisted ? 'Already downloaded — existing file kept' : 'Download complete!',
+    size: '',
+    speed: '',
+    eta: '',
+    percent: 100,
+    filePath: filePath || '',
+    alreadyExisted: Boolean(alreadyExisted),
+    errorMessage: '',
+    targetKey
+  };
+
+  const progressEl = document.getElementById('download-progress-container');
+  const thumbWrap = document.getElementById('active-download-thumb-wrap');
+  const iconEl = document.getElementById('active-download-icon');
+  const fillEl = document.getElementById('progress-fill');
+  const percentText = document.getElementById('progress-percent-text');
+  const substatusText = document.getElementById('progress-substatus-text');
+  const cancelBtn = document.getElementById('btn-cancel-download');
+  const completeActions = document.getElementById('active-download-complete-actions');
+  const openFolderBtn = document.getElementById('btn-active-open-folder');
+  const openFileBtn = document.getElementById('btn-active-open-file');
+  const copyPathBtn = document.getElementById('btn-active-copy-path');
+  const dismissBtn = document.getElementById('btn-active-dismiss');
+
+  if (progressEl) {
+    progressEl.classList.remove('is-error', 'is-indeterminate');
+    progressEl.classList.add('active', 'is-completed');
+  }
+  if (iconEl) iconEl.innerHTML = COMPLETED_ICON_SVG;
+  if (fillEl) fillEl.style.width = '100%';
+  if (percentText) percentText.textContent = '100%';
+  if (substatusText) {
+    substatusText.style.display = 'none';
+    substatusText.textContent = '';
+  }
+  if (cancelBtn) cancelBtn.style.display = 'none';
+  if (completeActions) completeActions.style.display = 'flex';
+  if (dismissBtn) dismissBtn.style.display = 'inline-flex';
+
+  if (thumbWrap) {
+    if (filePath) {
+      bindRecentThumbnailActions(thumbWrap, filePath);
+      thumbWrap.classList.add('is-draggable');
+      thumbWrap.title = 'Click to reveal · Double-click to open · Drag to import';
+    } else {
+      unbindRecentThumbnailActions(thumbWrap);
+      thumbWrap.classList.remove('is-draggable');
+      thumbWrap.title = '';
+    }
+  }
+
+  if (openFolderBtn) {
+    openFolderBtn.onclick = () => {
+      if (filePath) {
+        window.electronAPI.openFolder(filePath);
+      } else {
+        window.electronAPI.openDownloadFolder(targetKey);
+      }
+    };
+  }
+  if (openFileBtn) {
+    openFileBtn.style.display = filePath ? 'inline-flex' : 'none';
+    openFileBtn.onclick = () => {
+      if (!filePath) return;
+      if (window.electronAPI.openFile) {
+        window.electronAPI.openFile(filePath);
+      } else {
+        window.electronAPI.openFolder(filePath);
+      }
+    };
+  }
+  if (copyPathBtn) {
+    copyPathBtn.style.display = filePath ? 'inline-flex' : 'none';
+    copyPathBtn.classList.remove('is-copied');
+    if (copyPathBtn.dataset.idleHtml) {
+      copyPathBtn.innerHTML = copyPathBtn.dataset.idleHtml;
+    }
+    copyPathBtn.onclick = () => {
+      if (!filePath) return;
+      flashCopyPathButton(copyPathBtn);
+      copyTextToClipboard(filePath);
+    };
+  }
+  if (dismissBtn) {
+    dismissBtn.onclick = () => {
+      stopDownloadIndicator();
+    };
+  }
+
+  updateActiveDownloadBanner();
+  syncActiveDownloadVisibility(activeTab);
+}
+
+export function failDownloadIndicator(errorMessage) {
+  cancelPendingProgressRaf();
+  state.isDownloading = false;
+
+  const prevInfo = state.activeDownloadInfo || {};
+  const summary = formatErrorSummary(errorMessage);
+
+  state.activeDownloadInfo = {
+    ...prevInfo,
+    status: 'error',
+    owner: 'download',
+    indeterminate: false,
+    title: prevInfo.title || 'Download Failed',
+    badge: prevInfo.badge || 'ERROR',
+    phase: summary,
+    size: '',
+    speed: '',
+    eta: '',
+    errorMessage: String(errorMessage || '')
+  };
+
+  const progressEl = document.getElementById('download-progress-container');
+  const thumbWrap = document.getElementById('active-download-thumb-wrap');
+  const iconEl = document.getElementById('active-download-icon');
+  const substatusText = document.getElementById('progress-substatus-text');
+  const cancelBtn = document.getElementById('btn-cancel-download');
+  const completeActions = document.getElementById('active-download-complete-actions');
+  const dismissBtn = document.getElementById('btn-active-dismiss');
+
+  if (thumbWrap) {
+    unbindRecentThumbnailActions(thumbWrap);
+    thumbWrap.classList.remove('is-draggable');
+    thumbWrap.title = '';
+  }
+  if (progressEl) {
+    progressEl.classList.remove('is-completed', 'is-indeterminate');
+    progressEl.classList.add('active', 'is-error');
+  }
+  if (iconEl) iconEl.innerHTML = ERROR_ICON_SVG;
+  if (substatusText) {
+    substatusText.style.display = 'none';
+    substatusText.textContent = '';
+  }
+  if (cancelBtn) cancelBtn.style.display = 'none';
+  if (completeActions) completeActions.style.display = 'none';
+  if (dismissBtn) {
+    dismissBtn.style.display = 'inline-flex';
+    dismissBtn.onclick = () => {
+      stopDownloadIndicator();
+    };
+  }
+
+  updateActiveDownloadBanner();
+  syncActiveDownloadVisibility();
+}
+
 export function stopDownloadIndicator() {
+  cancelPendingProgressRaf();
+  downloadGeneration += 1;
   state.isDownloading = false;
   resetDownloadProgressState();
   resetActiveDownloadInfo();
+
+  currentActiveThumbSrc = '';
+  const thumbEl = document.getElementById('active-download-thumb');
+  const iconEl = document.getElementById('active-download-icon');
+  const thumbWrap = document.getElementById('active-download-thumb-wrap');
+  if (thumbEl) {
+    thumbEl.removeAttribute('src');
+    thumbEl.style.display = 'none';
+  }
+  if (iconEl) {
+    iconEl.innerHTML = SPINNER_ICON_SVG;
+    iconEl.style.display = 'flex';
+  }
+  if (thumbWrap) {
+    unbindRecentThumbnailActions(thumbWrap);
+    thumbWrap.classList.remove('is-draggable');
+    thumbWrap.title = '';
+  }
+
   const progressEl = document.getElementById('download-progress-container');
   if (progressEl) {
-    progressEl.classList.remove('active');
+    progressEl.classList.remove('active', 'is-completed', 'is-error', 'is-indeterminate');
     progressEl.style.display = 'none';
   }
-  
+
+  const cancelBtn = document.getElementById('btn-cancel-download');
+  const completeActions = document.getElementById('active-download-complete-actions');
+  const dismissBtn = document.getElementById('btn-active-dismiss');
+  if (cancelBtn) {
+    cancelBtn.style.display = 'inline-flex';
+    cancelBtn.disabled = false;
+  }
+  if (completeActions) completeActions.style.display = 'none';
+  if (dismissBtn) dismissBtn.style.display = 'none';
+
   const statsEl = document.getElementById('active-download-stats');
   if (statsEl) {
     statsEl.style.display = 'none';
@@ -392,6 +778,8 @@ export function stopDownloadIndicator() {
     substatusText.style.display = 'none';
     substatusText.textContent = '';
   }
+
+  syncBrowserViewIfActive();
 }
 
 // Helper to validate and highlight empty URL inputs with user feedback
@@ -417,6 +805,7 @@ const btnCancelDownload = document.getElementById('btn-cancel-download');
 if (btnCancelDownload) {
   btnCancelDownload.addEventListener('click', async () => {
     btnCancelDownload.disabled = true;
+    isUserCancelling = true;
     appendLog('[Download Cancelled] Stopping active download...', 'log-warn');
     try {
       if (window.electronAPI && typeof window.electronAPI.cancelDownload === 'function') {
@@ -425,6 +814,7 @@ if (btnCancelDownload) {
     } catch (err) {
       console.error('Failed to cancel download:', err);
     } finally {
+      isUserCancelling = false;
       stopDownloadIndicator();
       btnCancelDownload.disabled = false;
     }
@@ -485,7 +875,7 @@ document.getElementById('btn-download-subs').addEventListener('click', () => {
   const inputEl = document.getElementById('subs-url');
   const url = validateUrlInput(inputEl, 'YouTube subtitles URL');
   if (!url) return;
-  
+
   const lang = document.getElementById('subs-lang').value;
   hideDownloadCompleteCard('subtitles');
 
@@ -509,7 +899,7 @@ document.getElementById('btn-download-all-subs').addEventListener('click', () =>
   const inputEl = document.getElementById('subs-url');
   const url = validateUrlInput(inputEl, 'YouTube subtitles URL');
   if (!url) return;
-  
+
   hideDownloadCompleteCard('subtitles');
 
   startDownloadIndicator('Extracting all subtitles...', {
@@ -534,7 +924,7 @@ if (btnDownloadInstagram) {
     const inputEl = document.getElementById('instagram-url');
     const url = validateUrlInput(inputEl, 'Instagram URL');
     if (!url) return;
-    
+
     const format = document.getElementById('instagram-format').value;
     hideDownloadCompleteCard('instagram');
 
@@ -632,6 +1022,16 @@ const downloadCompleteCards = {
   }
 };
 
+for (const elements of Object.values(downloadCompleteCards)) {
+  if (elements.thumb && !elements.thumb.dataset.fallbackWired) {
+    elements.thumb.dataset.fallbackWired = '1';
+    elements.thumb.addEventListener('error', () => {
+      elements.thumb.style.display = 'none';
+      if (elements.icon) elements.icon.style.display = 'flex';
+    });
+  }
+}
+
 export function hideDownloadCompleteCard(targetTab) {
   if (targetTab && downloadCompleteCards[targetTab] && downloadCompleteCards[targetTab].card) {
     downloadCompleteCards[targetTab].card.style.display = 'none';
@@ -677,23 +1077,9 @@ export async function copyTextToClipboard(text) {
 }
 
 export function showDownloadCompleteCard({ type, url, filePath, title, thumbnail, alreadyExisted }) {
-  if (type === 'divider-import') return; // shown inside the Divider tab
-
-  let targetKey = 'video';
-  if (type === 'audio') targetKey = 'audio';
-  else if (type === 'subtitles') targetKey = 'subtitles';
-  else if (type === 'ig-video' || type === 'ig-audio' || type === 'instagram') targetKey = 'instagram';
-  else if (type === 'clip' || type === 'clip-audio') targetKey = 'clipper';
-  else if (type === 'twitch' || type === 'twitch-audio') targetKey = 'twitch';
-  else {
-    const activeTab = document.querySelector('.nav-btn.active')?.dataset.tab;
-    if (activeTab === 'audio-tab') targetKey = 'audio';
-    else if (activeTab === 'instagram-tab') targetKey = 'instagram';
-    else if (activeTab === 'subtitles-tab') targetKey = 'subtitles';
-    else if (activeTab === 'clipper-tab') targetKey = 'clipper';
-    else if (activeTab === 'twitch-tab') targetKey = 'twitch';
-    else targetKey = 'video';
-  }
+  const activeTab = document.querySelector('.nav-btn.active')?.dataset.tab;
+  const targetKey = resolveCompleteCardTarget(type, activeTab);
+  if (!targetKey) return; // divider-import is shown inside the Divider tab
 
   const elements = downloadCompleteCards[targetKey];
   if (!elements || !elements.card) return;
@@ -716,6 +1102,7 @@ export function showDownloadCompleteCard({ type, url, filePath, title, thumbnail
     elements.thumb.style.display = 'block';
     elements.icon.style.display = 'none';
   } else if (elements.thumb && elements.icon) {
+    elements.thumb.removeAttribute('src');
     elements.thumb.style.display = 'none';
     elements.icon.style.display = 'flex';
   }
@@ -739,20 +1126,7 @@ export function showDownloadCompleteCard({ type, url, filePath, title, thumbnail
 
   // Update Badge
   if (elements.badge) {
-    if (targetKey === 'video') {
-      elements.badge.textContent = (state.currentSettings.videoFormat || 'mp4').toUpperCase();
-    } else if (targetKey === 'audio') {
-      elements.badge.textContent = (state.currentSettings.audioFormat || 'mp3').toUpperCase();
-    } else if (targetKey === 'subtitles') {
-      elements.badge.textContent = 'VTT / SRT';
-    } else if (targetKey === 'instagram') {
-      elements.badge.textContent = (type && type.includes('audio')) ? 'IG MP3' : 'IG MP4';
-    } else if (targetKey === 'clipper') {
-      elements.badge.textContent = (type && type.includes('audio')) ? 'CLIP MP3' : 'CLIP MP4';
-    } else if (targetKey === 'twitch') {
-      const ext = filePath ? filePath.split('.').pop() : '';
-      elements.badge.textContent = ext && ext.length <= 5 ? `TWITCH ${ext.toUpperCase()}` : 'TWITCH';
-    }
+    elements.badge.textContent = formatCompleteBadge(targetKey, type, filePath, state.currentSettings);
   }
 
   // Wire Open Folder button
@@ -768,6 +1142,7 @@ export function showDownloadCompleteCard({ type, url, filePath, title, thumbnail
 
   // Wire Open File button
   if (elements.openFile) {
+    elements.openFile.style.display = filePath ? 'inline-flex' : 'none';
     elements.openFile.onclick = () => {
       if (filePath && window.electronAPI.openFile) {
         window.electronAPI.openFile(filePath);
@@ -779,6 +1154,7 @@ export function showDownloadCompleteCard({ type, url, filePath, title, thumbnail
 
   // Wire Copy Path button
   if (elements.copyPath) {
+    elements.copyPath.style.display = filePath ? 'inline-flex' : 'none';
     elements.copyPath.onclick = () => {
       if (!filePath) return;
       flashCopyPathButton(elements.copyPath);
@@ -794,8 +1170,12 @@ export function showDownloadCompleteCard({ type, url, filePath, title, thumbnail
   }
 
   // Wire native file drag on thumb wrap
-  if (elements.thumbWrap && filePath) {
-    bindRecentThumbnailActions(elements.thumbWrap, filePath);
+  if (elements.thumbWrap) {
+    if (filePath) {
+      bindRecentThumbnailActions(elements.thumbWrap, filePath);
+    } else {
+      unbindRecentThumbnailActions(elements.thumbWrap);
+    }
   }
 
   // Let other modules (Compress button, see renderer/compress-card.js) know which file this card shows
@@ -807,11 +1187,11 @@ export function showDownloadCompleteCard({ type, url, filePath, title, thumbnail
     detail: { cardKey: targetKey, type: type || '', filePath: filePath || '', url: url || '' }
   }));
 
-  // Display card with animation
+  // Display card with animation, then scroll after layout settles
   elements.card.style.display = 'flex';
-  try {
-    elements.card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  } catch (_) {}
+  requestAnimationFrame(() => {
+    try { elements.card.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (_) {}
+  });
 }
 
 // Terminal Output
@@ -858,6 +1238,25 @@ window.electronAPI.onUpdateLog((log) => {
   }
 });
 
+function renderDividerImportError(error) {
+  const inlineStatus = document.getElementById('divider-inline-status-container');
+  const resultBox = document.getElementById('divider-result-box');
+  if (inlineStatus) inlineStatus.style.display = 'block';
+  if (resultBox) {
+    resultBox.style.display = 'block';
+    resultBox.className = 'error';
+    resultBox.innerHTML = `
+      <div style="display: flex; align-items: flex-start; gap: 8px;">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="margin-top: 2px;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+        <div>
+          <div style="font-weight: 600;">Import/Download Failed</div>
+          <div style="font-size: 0.75rem; opacity: 0.9; margin-top: 2px;">${escapeHtml(error)}</div>
+        </div>
+      </div>
+    `;
+  }
+}
+
 window.electronAPI.onDownloadError((error) => {
   // A stray error while nothing is downloading (e.g. a yt-dlp channel switch stopping a probe) is only
   // logged: it must not flip any tab into an error state.
@@ -866,27 +1265,26 @@ window.electronAPI.onDownloadError((error) => {
     return;
   }
   appendLog(error, 'log-error');
-  stopDownloadIndicator();
-  
-  const currentTab = document.querySelector('.nav-btn.active').dataset.tab;
-  if (currentTab === 'divider-tab') {
-    const inlineStatus = document.getElementById('divider-inline-status-container');
-    const resultBox = document.getElementById('divider-result-box');
-    if (inlineStatus) inlineStatus.style.display = 'block';
-    if (resultBox) {
-      resultBox.style.display = 'block';
-      resultBox.className = 'error';
-      resultBox.innerHTML = `
-        <div style="display: flex; align-items: flex-start; gap: 8px;">
-          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="margin-top: 2px;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-          <div>
-            <div style="font-weight: 600;">Import/Download Failed</div>
-            <div style="font-size: 0.75rem; opacity: 0.9; margin-top: 2px;">${escapeHtml(error)}</div>
-          </div>
-        </div>
-      `;
-    }
+
+  const wasDivider = state.activeDownloadInfo.owner === 'divider';
+  const currentTab = document.querySelector('.nav-btn.active')?.dataset.tab;
+  const cancelled = isUserCancelling || /^Operation stopped:/i.test(String(error || ''));
+
+  if (cancelled) {
+    stopDownloadIndicator();
+    return;
   }
+
+  if (wasDivider) {
+    stopDownloadIndicator();
+    renderDividerImportError(error);
+    if (currentTab !== 'divider-tab') {
+      failDownloadIndicator(error);
+    }
+    return;
+  }
+
+  failDownloadIndicator(error);
 });
 
 window.electronAPI.onDownloadComplete((data) => {
@@ -897,6 +1295,10 @@ window.electronAPI.onDownloadComplete((data) => {
   if (state.currentSettings.soundEnabled) {
     playSuccessChime();
   }
-  stopDownloadIndicator();
+  if (data.type === 'divider-import') {
+    stopDownloadIndicator();
+    return;
+  }
+  completeDownloadIndicator(data);
   showDownloadCompleteCard(data);
 });

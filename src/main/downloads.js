@@ -59,8 +59,10 @@ function resolveFinalDownloadPath(candidatePath, downloadDir, startedAtMs) {
 // browser-sniffer and Divider-import downloads ('download') and the Divider's divide job ('divide').
 // Other work (Music Finder scan, GIF export, background probes) and other apps' yt-dlp.exe are left alone.
 const DOWNLOAD_CANCEL_GROUPS = ['download', 'divide'];
+let downloadCancelToken = 0;
 
 ipcMain.handle('cancel-download', async (event) => {
+  downloadCancelToken += 1;
   const win = BrowserWindow.fromWebContents(event.sender);
   await ctx.stopAllBlockingTasks(win, 'user cancelled download', {
     groups: DOWNLOAD_CANCEL_GROUPS,
@@ -176,6 +178,7 @@ ipcMain.handle('probe-playlist', async (_event, url) => {
 ipcMain.on('download-video', async (event, { url, quality }) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   if (ctx.isYtDlpSwitchInProgress(win, 'download-error')) return;
+  const cancelToken = downloadCancelToken;
 
   const baseDir = ctx.settings.downloadDir || app.getPath('downloads');
   const videoDir = path.join(baseDir, 'yt-videos');
@@ -184,6 +187,7 @@ ipcMain.on('download-video', async (event, { url, quality }) => {
 
   const outPath = path.join(videoDir, '%(title)s.%(ext)s');
   const args = await buildVideoDownloadArgs({ url, quality, outPath });
+  if (cancelToken !== downloadCancelToken || ctx.ytDlpChannelSwitchInProgress) return;
   const videoFormat = ctx.settings.videoFormat || 'mp4';
 
   safeSend(win, 'download-status', `[VIDEO] Starting download in ${videoFormat.toUpperCase()} format for ${url}...`);
@@ -223,6 +227,7 @@ ipcMain.on('download-video', async (event, { url, quality }) => {
 ipcMain.on('download-audio', async (event, { url }) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   if (ctx.isYtDlpSwitchInProgress(win, 'download-error')) return;
+  const cancelToken = downloadCancelToken;
 
   const baseDir = ctx.settings.downloadDir || app.getPath('downloads');
   const audioDir = path.join(baseDir, 'yt-audios');
@@ -256,6 +261,7 @@ ipcMain.on('download-audio', async (event, { url }) => {
 
   args.push('--', url);
   const finalArgs = await ctx.appendYtDlpCookieArgs(args);
+  if (cancelToken !== downloadCancelToken || ctx.ytDlpChannelSwitchInProgress) return;
 
   safeSend(win, 'download-status', `[AUDIO] Starting extraction to ${audioFormat.toUpperCase()} format for ${url}...`);
   
@@ -294,6 +300,7 @@ ipcMain.on('download-audio', async (event, { url }) => {
 ipcMain.on('download-subtitles', async (event, { url, lang }) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   if (ctx.isYtDlpSwitchInProgress(win, 'download-error')) return;
+  const cancelToken = downloadCancelToken;
 
   const baseDir = ctx.settings.downloadDir || app.getPath('downloads');
   const subsDir = path.join(baseDir, 'yt-subs');
@@ -330,6 +337,7 @@ ipcMain.on('download-subtitles', async (event, { url, lang }) => {
 
   args.push('--', url);
   const finalArgs = await ctx.appendYtDlpCookieArgs(args);
+  if (cancelToken !== downloadCancelToken || ctx.ytDlpChannelSwitchInProgress) return;
 
   safeSend(win, 'download-status', `[SUBS] Starting download for ${url}...`);
   
@@ -353,12 +361,17 @@ ipcMain.on('download-subtitles', async (event, { url, lang }) => {
   ytProcess.stderr.on('data', (data) => throttledProgress.push(data.toString()));
   ytProcess.on('close', (code, signal) => {
     throttledProgress.flush();
-    finalPath = resolveFinalDownloadPath(output.end().filePath, subsDir, downloadStartedAt);
+    const finished = output.end();
+    finalPath = resolveFinalDownloadPath(finished.filePath, subsDir, downloadStartedAt);
     const hasSubtitleFile = !!(finalPath && fs.existsSync(finalPath));
     if (code === 0 || hasSubtitleFile) {
-      safeSend(win, 'download-complete', { type: 'subtitles', url, status: 'Success', filePath: finalPath });
-      if (ctx.settings.autoOpenFolder && finalPath) {
-        ctx.openFolderOrRevealItem(finalPath);
+      if (!hasSubtitleFile) {
+        safeSend(win, 'download-error', `[SUBS] No subtitles were found for the selected language (${subLang}).`);
+      } else {
+        safeSend(win, 'download-complete', { type: 'subtitles', url, status: 'Success', filePath: finalPath, alreadyExisted: finished.existed });
+        if (ctx.settings.autoOpenFolder && finalPath) {
+          ctx.openFolderOrRevealItem(finalPath);
+        }
       }
     }
     else reportAbnormalDownloadExit(win, ytProcess, code, signal, '[SUBS]', `[SUBS] Download failed with code ${code}`);
@@ -372,9 +385,11 @@ const INSTAGRAM_FILE_NAME = '%(title).120B [%(id)s].%(ext)s';
 ipcMain.on('download-instagram', async (event, { url, format }) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   if (ctx.isYtDlpSwitchInProgress(win, 'download-error')) return;
+  const cancelToken = downloadCancelToken;
 
   url = ctx.normalizeInstagramUrl(url);
   await ctx.syncYtDlpChannel(win, { ensureLocal: true });
+  if (cancelToken !== downloadCancelToken || ctx.ytDlpChannelSwitchInProgress) return;
 
   const baseDir = ctx.settings.downloadDir || app.getPath('downloads');
   
@@ -436,6 +451,7 @@ ipcMain.on('download-instagram', async (event, { url, format }) => {
   
   args.push('--', url);
   const finalArgs = await ctx.appendYtDlpCookieArgs(args);
+  if (cancelToken !== downloadCancelToken || ctx.ytDlpChannelSwitchInProgress) return;
   
   const label = format === 'audio' ? 'AUDIO' : 'VIDEO';
   safeSend(win, 'download-status', `[INSTAGRAM ${label}] Starting download in ${format === 'audio' ? (ctx.settings.audioFormat || 'mp3').toUpperCase() : (ctx.settings.videoFormat || 'mp4').toUpperCase()} format for ${url}...`);
