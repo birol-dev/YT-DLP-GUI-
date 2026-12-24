@@ -7,8 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.1] - 2026-12-24
+
+### Fixed
+- **Active download card**
+  - Transition the active download card into a persistent **Completed** state (with Open Folder, Open File, Copy Path, native file drag-out, and Dismiss) or **Error** state instead of hiding it immediately when a download ends.
+  - Keep the active download card visible across all tabs (and resize the in-app Browser view around it), and show an immediate indeterminate indicator while probing playlists or extracting subtitles and unknown-duration streams.
+  - Fix completion card routing for video and browser-stream downloads so switching tabs mid-download no longer places results on the wrong tab or hides them.
+  - Fix progress parsing and race conditions: process all `\r`/`\n` lines so post-processor phases (`[Merger]`, `[ExtractAudio]`, `[VideoConvertor]`) are not skipped, cancel pending animation frames on stop/complete/error, clear stale speed/ETA values, strip `.fNNN` stream suffixes from titles, and isolate Divider tab progress/errors by task owner.
+  - Prevent flex clipping and broken text truncation on short windows or taller terminals, fix thumbnail fallback/thrashing, and replace the static spinner icon.
+- **Downloads**: prevent a zombie `yt-dlp` spawn when cancelling during async setup (e.g. Instagram channel sync/cookie export), report an error instead of a blank success when no subtitles exist for the selected language, and pass `alreadyExisted` for Twitch VODs.
+
 ### Internal
 - Move the GitHub Actions workflow to the v7 actions, which run on Node.js 24.
+- Extract pure download progress/routing helpers into `renderer/download-helpers.js` and add `test/active-download-card.test.js`.
 
 ## [1.12.0] - 2026-12-21
 
