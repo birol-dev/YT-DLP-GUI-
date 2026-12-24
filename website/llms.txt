@@ -44,4 +44,4 @@ Free. MIT License. No subscription. See https://ytdlpgui.birol.tech/pricing.md
 
 ## Version
 
-1.12.1 (released December 24, 2026). This file was updated December 24, 2026.
+1.13.0 (released December 24, 2026). This file was updated December 24, 2026.

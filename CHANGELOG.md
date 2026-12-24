@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-24
+
+### Performance
+- **Compress & FFmpeg**: disk-cache verified encoder capabilities in `compress-capabilities.json` with vendor-gated hardware probing (4.3x faster cold probe, 2,700x+ faster warm restart), use fast `-ss` + `-copyts` before burned subtitles, sample 4 frames in `detectCrop` (3.6x faster), pre-probe the next queued job, and lazy-initialize the Compress tab on first open.
+- **Setup, Divider & Music Finder**: extract archives on Windows with `tar.exe` instead of PowerShell `Expand-Archive` (19.7x faster), run Divider splits/crops in parallel (up to 4 workers) with GPU H.264 reuse, remove `fluent-ffmpeg` from `scan.js` in favor of direct FFmpeg slicing with a parallel worker pool, and run `yt-dlp` downloads with `--concurrent-fragments 8`.
+- **In-app browser & Renderer**: remove `Network.enable` CDP response buffering, cache the active guest page URL, cap concurrent background sniffer probes, update the sniffer list incrementally, defer Settings tool version checks until tab open, coalesce timeline drags with `requestAnimationFrame`, make Google Fonts non-blocking, and remove empty `src=""` attributes.
+
+### Security
+- **In-app browser**: enable `sandbox: true` and `webSecurity: true` on the guest `WebContentsView`, remove the unused `browser-proxy://` protocol, block private/loopback/link-local SSRF targets in `media-preview://`, resolve `fs.realpathSync` case-insensitively on Windows for local preview paths, and drop `srcdoc`/unsandbox iframe hydration.
+
+### Fixed
+- **Twitch VODs & Clipper**: play `.m3u8` Twitch VOD previews via `hls.js`, block non-progressive/DRM streams in Clipper, fix `clockToSeconds` validation, and lock concurrent Clipper preview builds.
+- **Divider, GIF & Compress**: even-round spatial crop dimensions (`trunc(iw/4)*2`) so odd-half resolutions like 854x480 no longer fail, reject GIF clips over 60s with a clear message and expose `cancel-gif`/`cancel-scan`, fix `pcm_s16le` MP4 remux audio compatibility, fix `loudnorm` 48 kHz resampling and multichannel layout parsing, and guard `ipapi.co` JSON parsing in the weather widget.
+- **Settings & Core**: flush settings asynchronously with dirty tracking, avoid caching failed playlist probes, and fix `folders.js` mappings for `divider` and `compress`.
+
+### Internal
+- Add `test/bugfixes-and-perf.test.js` covering main-process, browser-view, media, and renderer regressions.
+
 ## [1.12.1] - 2026-12-24
 
 ### Fixed
