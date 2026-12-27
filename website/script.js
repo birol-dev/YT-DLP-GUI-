@@ -26,6 +26,7 @@
     const demo = document.getElementById('demo');
     const video = document.getElementById('demo-video');
     const toggle = document.getElementById('demo-toggle');
+    const muteBtn = document.getElementById('demo-mute');
     if (!demo || !video) return;
 
     // The first chapter owns the video from 0s, even if its mark sits a little later.
@@ -38,7 +39,13 @@
 
     function setPaused(paused) {
       demo.classList.toggle('is-paused', paused);
-      if (toggle) toggle.setAttribute('aria-label', paused ? 'Play demo' : 'Pause demo');
+      if (toggle) toggle.setAttribute('aria-label', paused ? 'Play showreel' : 'Pause showreel');
+    }
+
+    function setMuted(muted) {
+      video.muted = muted;
+      demo.classList.toggle('is-muted', muted);
+      if (muteBtn) muteBtn.setAttribute('aria-label', muted ? 'Unmute showreel' : 'Mute showreel');
     }
 
     function play() {
@@ -80,6 +87,19 @@
         }
       });
     }
+
+    if (muteBtn) {
+      muteBtn.addEventListener('click', () => {
+        const nextMuted = !video.muted;
+        setMuted(nextMuted);
+        if (!nextMuted && video.paused) {
+          userPaused = false;
+          play();
+        }
+      });
+    }
+
+    setMuted(video.muted);
 
     video.addEventListener('play', () => setPaused(false));
     video.addEventListener('pause', () => setPaused(true));

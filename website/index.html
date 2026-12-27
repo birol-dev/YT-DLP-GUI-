@@ -41,7 +41,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500&amp;family=Geist+Mono:wght@400&amp;family=Newsreader:ital,opsz,wght@0,6..72,200..400;1,6..72,200..400&amp;display=swap">
-  <link rel="preload" as="image" href="assets/media/demo-poster.webp" fetchpriority="high">
+  <link rel="preload" as="image" href="assets/media/showreel-poster.webp" fetchpriority="high">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -52,6 +52,8 @@
     <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></symbol>
     <symbol id="i-pause" viewBox="0 0 24 24"><rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/></symbol>
     <symbol id="i-play" viewBox="0 0 24 24"><path d="M6 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L7.5 3.64A1 1 0 0 0 6 4.5z"/></symbol>
+    <symbol id="i-volume" viewBox="0 0 24 24"><path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.364 18.364a9 9 0 0 0 0-12.728"/></symbol>
+    <symbol id="i-volume-off" viewBox="0 0 24 24"><path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><line x1="22" x2="16" y1="9" y2="15"/><line x1="16" x2="22" y1="9" y2="15"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
     <symbol id="i-star" viewBox="0 0 24 24"><path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z"/></symbol>
     <symbol id="i-audio" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></symbol>
@@ -107,18 +109,22 @@
       </div>
 
       <div class="wrap-wide hero-media reveal">
-        <figure class="demo" id="demo">
+        <figure class="demo is-muted" id="demo">
           <div class="window">
-            <video id="demo-video" class="window-media" src="assets/media/demo.mp4" poster="assets/media/demo-poster.webp" width="1480" height="800" muted playsinline loop preload="auto" aria-label="YT-DLP GUI downloading a video, cutting a clip and switching between tools"></video>
-            <button type="button" class="demo-toggle" id="demo-toggle" aria-label="Pause demo">
+            <video id="demo-video" class="window-media" src="assets/media/showreel.mp4" poster="assets/media/showreel-poster.webp" width="1920" height="1080" muted playsinline loop preload="auto" aria-label="YT-DLP GUI 15-second showreel: paste a YouTube link, download video and audio, compress for Discord, and clip Twitch VODs"></video>
+            <button type="button" class="demo-mute" id="demo-mute" aria-label="Unmute showreel">
+              <svg class="i i-vol-on" aria-hidden="true"><use href="#i-volume"/></svg>
+              <svg class="i i-vol-off" aria-hidden="true"><use href="#i-volume-off"/></svg>
+            </button>
+            <button type="button" class="demo-toggle" id="demo-toggle" aria-label="Pause showreel">
               <svg class="i i-pause" aria-hidden="true"><use href="#i-pause"/></svg>
               <svg class="i i-play" aria-hidden="true"><use href="#i-play"/></svg>
             </button>
           </div>
-          <figcaption class="chapters" aria-label="Demo chapters">
-            <button type="button" class="chapter" data-at="0.6"><span class="chapter-bar"><span></span></span><span>Paste a link, get an MP4</span></button>
-            <button type="button" class="chapter" data-at="7.22"><span class="chapter-bar"><span></span></span><span>Cut just the part you need</span></button>
-            <button type="button" class="chapter" data-at="16.23"><span class="chapter-bar"><span></span></span><span>GIFs, splits and more</span></button>
+          <figcaption class="chapters" aria-label="Showreel chapters">
+            <button type="button" class="chapter" data-at="0"><span class="chapter-bar"><span></span></span><span>Paste a link</span></button>
+            <button type="button" class="chapter" data-at="4"><span class="chapter-bar"><span></span></span><span>Download, compress &amp; clip</span></button>
+            <button type="button" class="chapter" data-at="12"><span class="chapter-bar"><span></span></span><span>Premiere-ready</span></button>
           </figcaption>
         </figure>
       </div>
@@ -358,7 +364,7 @@
         "isPartOf": { "@id": "https://ytdlpgui.birol.tech/#website" },
         "about": { "@id": "https://ytdlpgui.birol.tech/#software" },
         "datePublished": "2026-05-19",
-        "dateModified": "2026-12-24",
+        "dateModified": "2026-12-27",
         "inLanguage": "en-US"
       },
       {

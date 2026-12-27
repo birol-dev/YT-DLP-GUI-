@@ -4,6 +4,14 @@ A premium, open-source desktop application that wraps the powerful `yt-dlp` comm
 
 [![Download Latest Release](https://img.shields.io/github/v/release/birol-dev/YT-DLP-GUI-?label=Download%20Latest%20Release&style=for-the-badge)](https://github.com/birol-dev/YT-DLP-GUI-/releases)
 
+<p align="center">
+  <a href="https://ytdlpgui.birol.tech/">
+    <img src="assets/showreel-preview.gif" alt="YT-DLP GUI 15-second showreel: paste a YouTube link, download video and audio, compress for Discord, and clip Twitch VODs" width="840" />
+  </a>
+  <br />
+  <sub><a href="https://ytdlpgui.birol.tech/">Watch in 1080p 60fps with sound on ytdlpgui.birol.tech</a> · <a href="https://github.com/birol-dev/YT-DLP-GUI-/blob/main/website/assets/media/showreel.mp4">Direct MP4</a></sub>
+</p>
+
 ---
 
 ## Key Features
