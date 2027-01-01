@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Internal
+- Create the draft release before electron-builder uploads to it. Its parallel uploads gave v1.14.0 a second draft.
+
 ## [1.14.0] - 2027-01-01
 
 ### Security

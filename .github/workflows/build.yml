@@ -41,6 +41,17 @@ jobs:
       - name: Run Automated Regression Tests
         run: npm test
 
+      # electron-builder uploads its files at the same time, and every upload that finds no release creates one.
+      # v1.14.0 got two drafts that way, so the draft has to be there before the uploads start.
+      - name: Create Draft Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          gh release view "v$VERSION" > /dev/null 2>&1 || gh release create "v$VERSION" --draft --title "$VERSION" --notes "" --target "$GITHUB_SHA"
+
       # For a tag push (e.g. v1.1.1), build and publish directly to GitHub Releases.
       # For a push to main or workflow_dispatch, just build the exe without publishing, and upload it as a workflow artifact.
       - name: Build and Publish (Tags or Manual Publish)

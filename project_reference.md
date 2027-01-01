@@ -289,7 +289,7 @@ Bundled via `electron-builder` into NSIS executables for Windows.
 - Build scripts:
   - `npm run pack` (directory build)
   - `npm run dist` (standalone setup bundle generation)
-- CI: `.github/workflows/build.yml` runs `npm test` and `npm run dist` on `windows-latest`. Pushes to `main` upload the installer as a workflow artifact; `v*` tags (or a manual run with **publish**) publish it to GitHub Releases.
+- CI: `.github/workflows/build.yml` runs `npm test` and `npm run dist` on `windows-latest`. Pushes to `main` upload the installer as a workflow artifact; `v*` tags (or a manual run with **publish**) upload it to a draft on GitHub Releases, which is then published by hand. The draft is created in a step of its own: electron-builder uploads in parallel and would otherwise create one per file.
 
 ## Tests
 `npm test` runs `node --test` over `test/*.test.js` and `test/performance.benchmark.js`. Most suites read the concatenated main / renderer sources via `test/helpers/source.js` and assert on them (IPC contract, DOM IDs, settings schema, feature wiring); `clipper-preview` and `twitch-vod` also unit-test the pure helper modules.

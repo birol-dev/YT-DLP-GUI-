@@ -173,7 +173,7 @@ npm run dist
 This encapsulates all code and maps designated icons (`build/icon.png`) into a single setup executable. `npm run pack` produces an unpacked directory build instead.
 
 #### 5. Continuous Integration
-`.github/workflows/build.yml` runs `npm test` and builds the installer on `windows-latest` for every push to `main` (uploaded as a workflow artifact). Pushing a `v*` tag, or a manual run with **publish** checked, publishes the installer to GitHub Releases.
+`.github/workflows/build.yml` runs `npm test` and builds the installer on `windows-latest` for every push to `main` (uploaded as a workflow artifact). Pushing a `v*` tag, or a manual run with **publish** checked, uploads the installer to a draft on GitHub Releases, which is then published by hand.
 
 ---
 
