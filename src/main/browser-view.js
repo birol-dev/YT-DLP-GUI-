@@ -143,20 +143,37 @@ function buildStreamRequestHeaders(pageUrl) {
   return headers;
 }
 
-function resolveGuestRequestOrigin(details) {
-  if (cachedGuestParsedUrl) return cachedGuestParsedUrl.origin;
-  const pageUrl = getGuestPageUrl();
-  if (pageUrl) {
-    try {
-      return new URL(pageUrl).origin;
-    } catch (e) {}
+// What the address bar does with its text: "example.com/watch" is an address, "funny cats" is a search.
+function toBrowserUrl(input) {
+  const text = String(input || '').trim();
+  if (!text || /^https?:\/\//i.test(text)) return text;
+  if (!/\s/.test(text)) {
+    if (/^(?:localhost|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:[/?#]|$)/i.test(text)) return `http://${text}`;
+    if (/^[^/?#.]+(?:\.[^/?#.]+)+(?:[/?#]|$)/.test(text)) return `https://${text}`;
   }
-  if (details.referrer && details.referrer.startsWith('http')) {
-    try {
-      return new URL(details.referrer).origin;
-    } catch (e) {}
+  return `https://www.google.com/search?q=${encodeURIComponent(text)}`;
+}
+
+// YouTube streams in a format of its own that cannot be saved directly, so nothing would ever be detected
+// there. Its video pages are offered as a whole instead: yt-dlp downloads them by their address.
+function isYoutubeVideoPage(url) {
+  try {
+    const { hostname, pathname, searchParams } = new URL(url);
+    return /(?:^|\.)youtube\.com$/.test(hostname) && (/^\/(?:shorts|live)\/[\w-]{11}/.test(pathname) || (pathname === '/watch' && searchParams.has('v')));
+  } catch (e) {
+    return false;
   }
-  return '*';
+}
+
+// Shown in place of the blank page that Chromium leaves behind when a site cannot be loaded.
+function buildLoadErrorHtml(url, description) {
+  const escape = (value) => String(value).replace(/[&<>"]/g, (ch) => `&#${ch.charCodeAt(0)};`);
+  return `<head><title>Page not loaded</title></head>
+    <body style="margin:0;min-height:100vh;display:grid;place-content:center;gap:8px;padding:24px;box-sizing:border-box;text-align:center;background:#0c0c0c;color:#e5e5e5;font:15px system-ui,sans-serif">
+      <h1 style="margin:0;font-size:20px">This page could not be loaded</h1>
+      <p style="margin:0;color:#a3a3a3;overflow-wrap:anywhere">${escape(url)}</p>
+      <p style="margin:0;color:#a3a3a3">Check the address and your internet connection, then press Reload. (${escape(description)})</p>
+    </body>`;
 }
 
 const EMBED_PLAYER_HOST_HINTS = [
@@ -169,6 +186,14 @@ const EMBED_PROXY_HOSTS = [
   'vidrame.pro', 'vidrame.net', 'vidmoly.to', 'vidplay',
   'close.video', 'rapidvid', 'streamtape.com', 'doodstream', 'filemoon'
 ];
+
+function hostnameOf(url) {
+  try {
+    return new URL(url).hostname;
+  } catch (e) {
+    return '';
+  }
+}
 
 function isEmbedPlayerHost(hostname) {
   const host = (hostname || '').toLowerCase();
@@ -471,7 +496,7 @@ function setupGuestNetworkHooks(webContents) {
 const MEDIA_EXTENSIONS = ['.mp4', '.mkv', '.mp3', '.aac', '.m3u8', '.mpd', '.webm', '.wav', '.ogg'];
 const STATIC_NON_MEDIA_EXTENSIONS = ['.ts', '.m4s', '.cmfv', '.cmfa', '.vtt', '.srt', '.js', '.css', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.woff2', '.woff', '.json', '.ico'];
 const MEDIA_MIME_TYPES = ['video/', 'audio/', 'application/x-mpegurl', 'application/vnd.apple.mpegurl', 'application/dash+xml'];
-const HEADERS_TO_REMOVE = new Set([
+const FRAME_BLOCKING_HEADERS = new Set([
   'x-frame-options',
   'content-security-policy',
   'cross-origin-resource-policy',
@@ -599,7 +624,21 @@ ipcMain.on('browser-view-init', async (event, bounds) => {
       if (isMainFrame) updateCachedGuestPageUrl(url);
     });
     guestBrowserView.webContents.on('did-navigate', (e, url) => sendNav(url));
-    guestBrowserView.webContents.on('did-navigate-in-page', (e, url) => sendNav(url));
+    // Embedded players and ads navigate inside their own frames; only the page itself belongs in the address bar
+    guestBrowserView.webContents.on('did-navigate-in-page', (e, url, isMainFrame) => {
+      if (isMainFrame) sendNav(url);
+    });
+    guestBrowserView.webContents.on('page-title-updated', (e, title) => {
+      const url = guestBrowserView.webContents.getURL();
+      const name = title.replace(/^\(\d+\)\s*/, '').replace(/\s+-\s+YouTube$/, '').trim();
+      if (!isYoutubeVideoPage(url) || !name || name === 'YouTube' || win.isDestroyed()) return;
+      win.webContents.send('media-detected', { url, title: name, contentType: 'page', pageUrl: url });
+    });
+    guestBrowserView.webContents.on('did-fail-load', (e, errorCode, description, url, isMainFrame) => {
+      if (!isMainFrame || errorCode === -3) return; // -3: another navigation took over
+      const html = buildLoadErrorHtml(url, description);
+      guestBrowserView.webContents.executeJavaScript(`document.documentElement.innerHTML = ${JSON.stringify(html)}`).catch(() => {});
+    });
     
     registerGuestEmbedProxy(guestSession);
     setupGuestNetworkHooks(guestBrowserView.webContents);
@@ -632,29 +671,16 @@ ipcMain.on('browser-view-init', async (event, bounds) => {
           return;
         }
         const responseHeaders = { ...details.responseHeaders };
-        
-        // Remove blocking headers to allow embeds and standard playback
-        for (const key of Object.keys(responseHeaders)) {
-          if (HEADERS_TO_REMOVE.has(key.toLowerCase())) {
-            delete responseHeaders[key];
+
+        // Video hosts sometimes refuse to be shown inside another page, so their own frames get that
+        // lifted. Everything else stays exactly as the site sent it, the Access-Control-* headers above
+        // all: people sign in to their accounts here. Writing our own let any page read the replies of
+        // every other site, and next to the site's own header it broke the requests that were allowed.
+        if (details.resourceType === 'subFrame' && isEmbedPlayerHost(hostnameOf(details.url))) {
+          for (const key of Object.keys(responseHeaders)) {
+            if (FRAME_BLOCKING_HEADERS.has(key.toLowerCase())) delete responseHeaders[key];
           }
         }
-
-        // Let cross-origin embed iframes send a full Referer (Chromium default strips it).
-        if (details.resourceType === 'mainFrame' || details.resourceType === 'subFrame') {
-          responseHeaders['Referrer-Policy'] = ['unsafe-url'];
-        }
-
-        // Determine requesting origin for CORS dynamically to avoid credentials/wildcard conflicts
-        const requestOrigin = resolveGuestRequestOrigin(details);
-
-        responseHeaders['Access-Control-Allow-Origin'] = [requestOrigin];
-        responseHeaders['Access-Control-Allow-Headers'] = ['Range, Content-Range, Content-Length, Accept, Origin, Referer, Content-Type, Authorization'];
-        responseHeaders['Access-Control-Allow-Methods'] = ['GET, HEAD, OPTIONS'];
-        if (requestOrigin !== '*') {
-          responseHeaders['Access-Control-Allow-Credentials'] = ['true'];
-        }
-        responseHeaders['Access-Control-Expose-Headers'] = ['Content-Length, Content-Range, Accept-Ranges'];
 
         // Inspect content-type for sniffer
         let contentType = '';
@@ -716,11 +742,8 @@ ipcMain.on('browser-view-init', async (event, bounds) => {
 });
 
 ipcMain.on('browser-view-load', (event, url) => {
-  if (guestBrowserView) {
-    let targetUrl = url.trim();
-    if (!/^https?:\/\//i.test(targetUrl)) {
-      targetUrl = 'https://' + targetUrl;
-    }
+  const targetUrl = toBrowserUrl(url);
+  if (guestBrowserView && targetUrl) {
     guestBrowserView.webContents.loadURL(targetUrl).catch(err => {
       console.error('Failed to load url:', err);
     });
@@ -763,9 +786,19 @@ ipcMain.on('browser-view-resize', (event, bounds) => {
   }
 });
 
+// A hidden page would play on, with nothing on screen to stop it. Embedded players sit in frames of their own.
+function pauseGuestMedia() {
+  const pause = "document.querySelectorAll('video, audio').forEach((media) => media.pause())";
+  const { mainFrame } = guestBrowserView.webContents;
+  for (const frame of (mainFrame && mainFrame.framesInSubtree) || []) {
+    frame.executeJavaScript(pause).catch(() => {});
+  }
+}
+
 ipcMain.on('browser-view-hide', () => {
   if (guestBrowserView) {
     guestBrowserView.setBounds({ x: 0, y: 0, width: 0, height: 0 });
+    pauseGuestMedia();
   }
 });
 
@@ -807,14 +840,9 @@ ipcMain.on('download-media-stream', async (event, { url, title, contentType, pag
     return;
   }
   const cancelToken = ctx.getDownloadCancelToken();
-  const baseDir = ctx.settings.downloadDir || app.getPath('downloads');
-
   const isAudioOnly = contentType && contentType.toLowerCase().startsWith('audio/');
-  const subFolder = isAudioOnly ? 'yt-audios' : 'yt-videos';
-  const targetDir = path.join(baseDir, subFolder);
-  if (!fs.existsSync(targetDir)) {
-    fs.mkdirSync(targetDir, { recursive: true });
-  }
+  const targetDir = ctx.prepareDownloadFolder(win, '[STREAM]', isAudioOnly ? 'yt-audios' : 'yt-videos');
+  if (!targetDir) return;
 
   let cleanTitle = ctx.sanitizeFilename(title || 'stream_download');
 
@@ -920,7 +948,10 @@ ipcMain.on('download-media-stream', async (event, { url, title, contentType, pag
     } else if (code === null || ctx.wasProcessStopped(proc)) {
       // Killed (user cancelled / channel switch) - the registry already notified the renderer
     } else {
-      win.webContents.send('download-error', `[STREAM] FFmpeg ${isAudioOnly ? 'audio extraction' : 'copy'} failed with code ${code}.\nStderr: ${stderr.slice(-200)}`);
+      const detail = stderr.trim().split(/\r\n|\n|\r/).pop() || `FFmpeg ended with code ${code}.`;
+      win.webContents.send('download-error', `[STREAM] ${/\b40[13]\b|forbidden|unauthorized/i.test(stderr)
+        ? 'The site refused to hand out this stream. Play the video for a moment on the Browser tab, then try again.'
+        : `The stream could not be saved. ${detail}`}`);
     }
   });
 
@@ -959,7 +990,8 @@ function isBlockedPrivateHost(urlStr) {
     const rawHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
     if (!rawHost || rawHost === 'localhost' || rawHost.endsWith('.localhost')) return true;
     if (rawHost === '::1' || rawHost === '0:0:0:0:0:0:0:1' || rawHost === '::') return true;
-    if (rawHost.startsWith('fc') || rawHost.startsWith('fd') || rawHost.startsWith('fe80:')) return true;
+    // Private IPv6 ranges. The ":" keeps ordinary names such as fcdn.example.com out of it.
+    if (rawHost.includes(':') && /^(?:fc|fd|fe80)/.test(rawHost)) return true;
     const host = rawHost.startsWith('::ffff:') ? rawHost.slice(7) : rawHost;
     const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
     if (ipv4) {
@@ -992,6 +1024,9 @@ function requestRemotePreview(targetUrl, method, headers, signal) {
       url: targetUrl,
       session: getGuestSession(),
       useSessionCookies: true,
+      // Chromium refuses a request whose Referer goes beyond the default policy (ERR_BLOCKED_BY_CLIENT),
+      // for example any Referer from an https page to an http file
+      referrerPolicy: 'unsafe-url',
       redirect: 'manual'
     });
     const timer = setTimeout(() => {
@@ -1134,7 +1169,8 @@ function registerMediaProtocols() {
       // Remote media is fetched through the in-app browser session (cookies) with the page as Referer.
       const method = request.method === 'HEAD' ? 'HEAD' : 'GET';
       const fetchHeaders = { 'User-Agent': BROWSER_USER_AGENT };
-      if (pageUrl) fetchHeaders['Referer'] = pageUrl;
+      // The site is enough for hotlink checks; the rest of the address is nobody else's business
+      if (pageUrl) fetchHeaders['Referer'] = buildEmbedReferer(pageUrl);
       const range = request.headers.get('range');
       if (range) fetchHeaders['Range'] = range;
 
@@ -1168,7 +1204,8 @@ ctx.migrateDefaultSessionCookiesToGuest = migrateDefaultSessionCookiesToGuest;
 ctx.pickStreamOutput = pickStreamOutput;
 ctx.getGuestPageUrl = getGuestPageUrl;
 ctx.buildStreamRequestHeaders = buildStreamRequestHeaders;
-ctx.resolveGuestRequestOrigin = resolveGuestRequestOrigin;
+ctx.toBrowserUrl = toBrowserUrl;
+ctx.isYoutubeVideoPage = isYoutubeVideoPage;
 ctx.EMBED_PLAYER_HOST_HINTS = EMBED_PLAYER_HOST_HINTS;
 ctx.EMBED_PROXY_HOSTS = EMBED_PROXY_HOSTS;
 ctx.isEmbedPlayerHost = isEmbedPlayerHost;
@@ -1195,4 +1232,4 @@ ctx.MEDIA_EXTENSIONS = MEDIA_EXTENSIONS;
 ctx.MEDIA_MIME_TYPES = MEDIA_MIME_TYPES;
 ctx.isMedia = isMedia;
 ctx.registerMediaProtocols = registerMediaProtocols;
-module.exports = { guestBrowserView, guestBrowserHooksVersion, BROWSER_USER_AGENT, GUEST_BROWSER_HOOKS_VERSION, GUEST_BROWSER_PARTITION, getGuestSession, ensureGuestSessionReady, migrateDefaultSessionCookiesToGuest, pickStreamOutput, getGuestPageUrl, buildStreamRequestHeaders, resolveGuestRequestOrigin, EMBED_PLAYER_HOST_HINTS, EMBED_PROXY_HOSTS, isEmbedPlayerHost, isEmbedProxyHost, getHeaderIgnoreCase, deleteHeaderIgnoreCase, isNavigationResourceType, refererMatchesParentSite, applyGuestBrowserHeaders, buildEmbedReferer, injectEmbedBaseHref, buildBrowserProxyUrl, getEmbedProxyUrlFilters, registerGuestEmbedProxy, fetchEmbedDocument, getEmbedFetchPatterns, normalizeEmbedUrl, hydratedIframeUrls, embedIframeFirstSeen, EMBED_SRCDOC_WAIT_MS, startEmbedIframeHydration, setupGuestNetworkHooks, MEDIA_EXTENSIONS, MEDIA_MIME_TYPES, isMedia, registerMediaProtocols };
+module.exports = { guestBrowserView, guestBrowserHooksVersion, BROWSER_USER_AGENT, GUEST_BROWSER_HOOKS_VERSION, GUEST_BROWSER_PARTITION, getGuestSession, ensureGuestSessionReady, migrateDefaultSessionCookiesToGuest, pickStreamOutput, getGuestPageUrl, buildStreamRequestHeaders, toBrowserUrl, isYoutubeVideoPage, isBlockedPrivateHost, EMBED_PLAYER_HOST_HINTS, EMBED_PROXY_HOSTS, isEmbedPlayerHost, isEmbedProxyHost, getHeaderIgnoreCase, deleteHeaderIgnoreCase, isNavigationResourceType, refererMatchesParentSite, applyGuestBrowserHeaders, buildEmbedReferer, injectEmbedBaseHref, buildBrowserProxyUrl, getEmbedProxyUrlFilters, registerGuestEmbedProxy, fetchEmbedDocument, getEmbedFetchPatterns, normalizeEmbedUrl, hydratedIframeUrls, embedIframeFirstSeen, EMBED_SRCDOC_WAIT_MS, startEmbedIframeHydration, setupGuestNetworkHooks, MEDIA_EXTENSIONS, MEDIA_MIME_TYPES, isMedia, registerMediaProtocols };

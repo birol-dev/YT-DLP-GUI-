@@ -563,9 +563,22 @@ describe('compressor helpers: rate control and speed', () => {
     assert.deepStrictEqual(helpers.speedToPresetArgs('h264_qsv', 'fast'), ['-preset', 'veryfast']);
     assert.deepStrictEqual(helpers.speedToPresetArgs('hevc_amf', 'slow'), ['-quality', 'quality']);
     assert.deepStrictEqual(helpers.speedToPresetArgs('libaom-av1', 'fast'), ['-cpu-used', '8', '-row-mt', '1']);
+    assert.deepStrictEqual(helpers.speedToPresetArgs('libaom-av1', 'balanced', false, { width: 1080, height: 1920 }), ['-cpu-used', '6', '-row-mt', '1', '-tiles', '2x2']);
+    assert.ok(!helpers.speedToPresetArgs('libaom-av1', 'balanced', false, { width: 854, height: 480 }).includes('-tiles'));
     assert.deepStrictEqual(helpers.speedToPresetArgs('libsvtav1', 'balanced'), ['-preset', '8']);
     assert.deepStrictEqual(helpers.speedToPresetArgs('libvpx-vp9', 'slow'), ['-deadline', 'good', '-cpu-used', '1', '-row-mt', '1']);
     assert.deepStrictEqual(helpers.speedToPresetArgs('unknown_encoder', 'fast'), []);
+  });
+
+  test('a driver that blocks GPU encoding is mentioned where it makes a difference', () => {
+    const probe = { size: 50e6, duration: 60, width: 1920, height: 1080, fps: 30, vcodec: 'h264', videoKbps: 6000, container: 'mp4', hasVideo: true, audioTracks: [], subtitleTracks: [] };
+    const cpu = { codecs: { h264: [{ name: 'libx264', hardware: false }], hevc: [{ name: 'libx265', hardware: false }], av1: [{ name: 'libaom-av1', hardware: false }], vp9: [] }, autoEncoder: { h264: 'libx264', hevc: 'libx265', av1: 'libaom-av1', vp9: null } };
+    const notes = (options, capabilities = { ...cpu, nvidiaDriverNeeded: '610' }) => helpers.estimate({ probe, options, capabilities }).notes.join(' ');
+    assert.match(notes({ codec: 'h264' }), /NVIDIA driver to 610 or newer/);
+    assert.doesNotMatch(notes({ codec: 'av1' }), /driver/, 'most cards cannot encode AV1 with any driver');
+    assert.doesNotMatch(notes({ codec: 'h264', encoder: 'libx264' }), /driver/, 'the processor was picked by hand');
+    assert.doesNotMatch(notes({ mode: 'remux' }), /driver/);
+    assert.doesNotMatch(notes({ codec: 'h264' }, cpu), /driver/);
   });
 
   test('an unknown speed behaves like balanced', () => {

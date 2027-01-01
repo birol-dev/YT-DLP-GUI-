@@ -145,12 +145,12 @@ describe('download arguments', () => {
     assert.match(output[output.indexOf('-o') + 1], /\[%\(id\)s\]\.%\(ext\)s$/);
   });
 
-  test('the fallback formats respect the chosen quality', async () => {
+  test('every format choice respects the chosen quality', async () => {
     for (const format of ['mp4', 'mkv', 'webm']) {
       ctx.settings.videoFormat = format;
       const { args } = await send('download-video', { url: 'https://example.com/v', quality: '480' }, done);
-      const alternatives = args[args.indexOf('-f') + 1].split('/');
-      assert.ok(alternatives.slice(0, -1).every((f) => /height<=\??480/.test(f)), `${format}: ${alternatives}`);
+      // Sorting covers all alternatives of -f at once, also the ones for sites with combined files only
+      assert.strictEqual(args[args.indexOf('-S') + 1], 'res:480', `${format}: ${args.join(' ')}`);
     }
     ctx.settings.videoFormat = 'mp4';
   });
@@ -306,6 +306,26 @@ describe('FFmpeg updates', () => {
       else process.env.PSModulePath = realModulePath;
       busy.kill();
       await new Promise((resolve) => busy.once('exit', resolve));
+      fs.rmSync(ctx.localFfmpeg, { force: true });
+    }
+  });
+});
+
+describe('FFmpeg archives', () => {
+  test('the program is found in the folder that gyan.dev packs it into', { skip: process.platform !== 'win32' && 'Windows archives only' }, async () => {
+    fs.mkdirSync(ctx.localBinDir, { recursive: true });
+    const bin = path.join(tmpRoot, 'gyan', 'ffmpeg-9.1-essentials_build', 'bin');
+    fs.mkdirSync(bin, { recursive: true });
+    fs.writeFileSync(path.join(bin, 'ffmpeg.exe'), Buffer.alloc(1100000, 'the encoder '));
+    fs.writeFileSync(path.join(bin, 'ffprobe.exe'), Buffer.alloc(1100000, 'not this one '));
+    const zip = path.join(tmpRoot, 'gyan.zip');
+    const windowsTar = path.join(process.env.SystemRoot, 'System32', 'tar.exe');
+    childProcess.execFileSync(windowsTar, ['-a', '-cf', zip, '-C', path.join(tmpRoot, 'gyan'), 'ffmpeg-9.1-essentials_build']);
+    try {
+      await ctx.installFfmpegArchive(zip);
+      assert.strictEqual(fs.readFileSync(ctx.localFfmpeg).subarray(0, 11).toString(), 'the encoder');
+      assert.deepStrictEqual(fs.readdirSync(ctx.localBinDir).filter((name) => /ffmpeg|ffprobe/.test(name)), ['ffmpeg.exe'], 'nothing else is left');
+    } finally {
       fs.rmSync(ctx.localFfmpeg, { force: true });
     }
   });

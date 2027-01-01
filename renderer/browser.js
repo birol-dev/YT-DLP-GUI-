@@ -145,9 +145,15 @@ const SNIFFER_BADGE_STYLE = 'padding: 1px 4px; font-size: 0.6rem;';
 const SNIFFER_PRIMARY_BADGE_STYLE = 'padding: 1px 4px; font-size: 0.6rem; background-color: hsl(var(--primary) / 0.15); color: hsl(var(--primary)); border: 1px solid hsl(var(--primary) / 0.3); font-weight: 600;';
 const SNIFFER_SECONDARY_BADGE_STYLE = 'padding: 1px 4px; font-size: 0.6rem; background-color: hsl(var(--secondary)); border: 1px solid hsl(var(--border)); color: hsl(var(--foreground)); font-weight: 600;';
 
+// A video page that is downloaded by its address (YouTube), not a media file
+function isPageItem(media) {
+  return media.contentType === 'page';
+}
+
 // Builds the badge row for a sniffed media item. Every interpolated value comes from the guest page
 // or the probe and is escaped before it reaches innerHTML.
 function buildSnifferBadgesHtml(media) {
+  if (isPageItem(media)) return `<span class="badge" style="${SNIFFER_BADGE_STYLE}">Video on this page</span>`;
   const isAudio = Boolean(media.contentType && media.contentType.toLowerCase().startsWith('audio/'));
   const isHls = String(media.url || '').includes('.m3u8');
   const badgeText = isHls ? 'HLS Stream' : (isAudio ? 'Audio' : 'Video');
@@ -194,6 +200,7 @@ function updateSnifferChrome() {
 
 function getSnifferDisplayTitle(media) {
   let displayTitle = media.title || 'Media Stream';
+  if (isPageItem(media)) return displayTitle;
   try {
     const cleanUrl = media.url.split('?')[0].split('#')[0];
     const filename = cleanUrl.substring(cleanUrl.lastIndexOf('/') + 1);
@@ -244,7 +251,8 @@ ${buildSnifferBadgesHtml(media)}
   const btnDl = item.querySelector('.btn-dl');
   const btnCopy = item.querySelector('.btn-copy');
 
-  if (btnPreview) {
+  if (btnPreview && isPageItem(media)) btnPreview.remove(); // it is playing right there
+  else if (btnPreview) {
     btnPreview.addEventListener('click', () => {
       const latest = mediaMap.get(media.url)?.media || media;
       playPreview(latest.url, getSnifferDisplayTitle(latest), latest);
@@ -285,7 +293,7 @@ ${buildSnifferBadgesHtml(media)}
             badge: `VIDEO • ${quality}P ${(state.currentSettings.videoFormat || 'mp4').toUpperCase()}`,
             title: latest.title || pageUrl
           });
-          window.electronAPI.downloadVideo({ url: pageUrl, quality });
+          window.electronAPI.downloadVideo({ url: pageUrl, quality, noPlaylist: true });
           const downloadsBtn = document.querySelector('.nav-btn[data-tab="video-tab"]');
           if (downloadsBtn) downloadsBtn.click();
         }

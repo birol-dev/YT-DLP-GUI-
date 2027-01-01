@@ -8,7 +8,7 @@ const os = require('os');
 const crypto = require('crypto');
 const ctx = require('./ctx');
 const { extractStreamUrls } = require('./clipper-streams');
-const { createLineSplitter, createOutputTracker } = require('./ytdlp-output');
+const { createLineSplitter, createOutputTracker, createErrorCollector, describeYtDlpError } = require('./ytdlp-output');
 const { parseFfmpegProgressLine, formatSectionProgressLine, isYtDlpStatusLine } = require('./twitch-helpers');
 
 const PREVIEW_FORMAT =
@@ -249,7 +249,7 @@ if (ipcMain) {
       }
 
       if (result.code !== 0) {
-        return { success: false, error: result.stderr || 'Failed to fetch video information.' };
+        return { success: false, error: describeYtDlpError(result.stderr) || (result.timedOut ? 'The site took too long to answer. Try again.' : 'The video details could not be read. Check the link, then try again.') };
       }
 
       const firstLine = String(result.stdout || '').split(/\r?\n/).find((l) => l.trim().startsWith('{')) || result.stdout;
@@ -257,7 +257,8 @@ if (ipcMain) {
       try {
         parsed = JSON.parse(firstLine);
       } catch (e) {
-        return { success: false, error: 'JSON parse error: ' + e.message };
+        console.error('Unexpected yt-dlp output:', e.message);
+        return { success: false, error: 'The video details could not be read. Check the link, then try again.' };
       }
 
       if (parsed.is_live || parsed.live_status === 'is_live') {
@@ -332,55 +333,18 @@ if (ipcMain) {
   }
 
   const cancelToken = typeof ctx.getDownloadCancelToken === 'function' ? ctx.getDownloadCancelToken() : null;
-  const baseDir = ctx.settings.downloadDir || app.getPath('downloads');
   const isAudio = format === 'audio';
-  const subDir = isAudio ? 'yt-audios' : 'yt-videos';
-  const videoDir = path.join(baseDir, subDir);
-  
-  if (!fs.existsSync(videoDir)) fs.mkdirSync(videoDir, { recursive: true });
+  const clipLabel = `[CLIP ${isAudio ? 'AUDIO' : 'VIDEO'}]`;
+  const videoDir = ctx.prepareDownloadFolder(win, clipLabel, isAudio ? 'yt-audios' : 'yt-videos');
+  if (!videoDir) return;
 
-  const outPath = path.join(videoDir, '%(title).100B_clip_%(section_start)s_%(section_end)s.%(ext)s');
+  const outPath = ctx.outputTemplate(videoDir, '%(title).100B_clip_%(section_start)s_%(section_end)s.%(ext)s');
   const sectionStr = `*${startTime}-${endTime}`;
-  const safeQuality = parseInt(quality, 10) || 1080;
-  const runtimePrefix = typeof ctx.getYtDlpRuntimePrefixArgs === 'function' ? ctx.getYtDlpRuntimePrefixArgs() : [];
-  const hasFfmpegLoc = runtimePrefix.includes('--ffmpeg-location');
-  
-  let args = [...runtimePrefix];
-  let formatLabel = '';
-
-  if (isAudio) {
-    const audioFormat = ctx.settings.audioFormat || 'mp3';
-    formatLabel = audioFormat.toUpperCase();
-    args.push(
-      '-f', 'bestaudio',
-      '-x',
-      '--audio-format', audioFormat
-    );
-    if (audioFormat === 'mp3') {
-      args.push('--audio-quality', '0');
-    }
-  } else {
-    const videoFormat = ctx.settings.videoFormat || 'mp4';
-    formatLabel = videoFormat.toUpperCase();
-    let formatStr = '';
-    let mergeFormat = '';
-
-    if (videoFormat === 'webm') {
-      formatStr = `bestvideo[ext=webm][height<=${safeQuality}]+bestaudio[ext=webm]/best[ext=webm][height<=?${safeQuality}]/best[height<=?${safeQuality}]/best`;
-      mergeFormat = 'webm';
-    } else if (videoFormat === 'mkv') {
-      formatStr = `bestvideo[height<=${safeQuality}]+bestaudio/best[height<=?${safeQuality}]/best`;
-      mergeFormat = 'mkv';
-    } else {
-      formatStr = `bestvideo[vcodec^=avc1][height<=${safeQuality}]+bestaudio[ext=m4a]/best[ext=mp4][height<=?${safeQuality}]/best[height<=?${safeQuality}]/best`;
-      mergeFormat = 'mp4';
-    }
-    
-    args.push(
-      '-f', formatStr,
-      '--merge-output-format', mergeFormat
-    );
-  }
+  const formatLabel = (isAudio ? (ctx.settings.audioFormat || 'mp3') : (ctx.settings.videoFormat || 'mp4')).toUpperCase();
+  const args = [
+    ...ctx.ytDlpRuntimeArgs(),
+    ...(isAudio ? ctx.audioFormatArgs() : ctx.videoFormatArgs(quality))
+  ];
 
   args.push(
     '--no-playlist', // clip this video, not every video of the list the link came from
@@ -392,42 +356,37 @@ if (ipcMain) {
   }
   args.push(
     '-o', outPath,
-    '--no-mtime'
+    '--no-mtime',
+    '--', url.trim()
   );
-
-  if (!hasFfmpegLoc && fs.existsSync(ctx.localFfmpeg)) {
-    args.push('--ffmpeg-location', ctx.localBinDir);
-  }
-
-  args.push('--', url.trim());
   const finalArgs = await ctx.appendYtDlpCookieArgs(args);
   if ((cancelToken !== null && ctx.getDownloadCancelToken && cancelToken !== ctx.getDownloadCancelToken()) || ctx.ytDlpChannelSwitchInProgress) {
     return;
   }
 
-  send('download-status', `[CLIP ${isAudio ? 'AUDIO' : 'VIDEO'}] Starting download for section ${startTime}-${endTime} in ${formatLabel} format...`);
+  send('download-status', `${clipLabel} Starting download for section ${startTime}-${endTime} in ${formatLabel} format...`);
   
   const ytDlpPath = ctx.getYtDlpPath();
   const downloadStartedAt = Date.now();
   let ytProcess;
   try {
-    ytProcess = spawn(ytDlpPath, finalArgs, { windowsHide: true });
+    ytProcess = spawn(ytDlpPath, finalArgs, ctx.getYtDlpSpawnOptions());
   } catch (err) {
-    send('download-error', `[CLIP ${isAudio ? 'AUDIO' : 'VIDEO'}] Failed to start yt-dlp: ${err.message}`);
+    send('download-error', `${clipLabel} Failed to start yt-dlp: ${err.message}`);
     return;
   }
   ctx.registerYtDlpProcess(ytProcess);
   const throttledProgress = ctx.createThrottledProgressSender(win, 'download-progress', 50);
   const output = createOutputTracker();
+  const errors = createErrorCollector();
   let finalPath = '';
-  let stderrTail = '';
   let settled = false;
 
   ytProcess.on('error', (err) => {
     if (settled) return;
     settled = true;
     throttledProgress.flush();
-    send('download-error', `[CLIP ${isAudio ? 'AUDIO' : 'VIDEO'}] Failed to start yt-dlp: ${err.message}`);
+    send('download-error', `${clipLabel} Failed to start yt-dlp: ${err.message}`);
   });
   // FFmpeg fetches the section, so there is no percentage: turn its time= stats into one and leave
   // out the rest of its chatter.
@@ -447,7 +406,7 @@ if (ipcMain) {
     stdoutLines.push(data);
   });
   ytProcess.stderr.on('data', (data) => {
-    stderrTail = (stderrTail + data.toString()).slice(-4096);
+    errors.push(data);
     stderrLines.push(data);
   });
   
@@ -466,16 +425,8 @@ if (ipcMain) {
       }
     }
     else {
-      const clipLabel = `[CLIP ${isAudio ? 'AUDIO' : 'VIDEO'}]`;
-      const tailLine = stderrTail.trim().split(/\r?\n/).filter(Boolean).pop() || '';
-      ctx.reportAbnormalDownloadExit(
-        win,
-        ytProcess,
-        code,
-        signal,
-        clipLabel,
-        `${clipLabel} Download failed with code ${code}${tailLine ? `: ${tailLine}` : ''}`
-      );
+      const reason = describeYtDlpError(errors.end()) || `Download failed with code ${code}.`;
+      ctx.reportAbnormalDownloadExit(win, ytProcess, code, signal, clipLabel, `${clipLabel} ${reason}`);
     }
   });
 });

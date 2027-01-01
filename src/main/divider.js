@@ -6,7 +6,8 @@ const fs = require('fs');
 const https = require('https');
 const os = require('os');
 const ctx = require('./ctx');
-const { createOutputTracker, createLineSplitter } = require('./ytdlp-output');
+const { ensureSaveFolder } = require('./folders');
+const { createOutputTracker, createLineSplitter, createErrorCollector, describeYtDlpError } = require('./ytdlp-output');
 
 // Video Divider Helpers & Handlers
 
@@ -45,15 +46,8 @@ function getReencodeExtension(ext) {
 }
 
 function buildDivideOutputDir(inputPath) {
-  const baseDir = ctx.settings.downloadDir || app.getPath('downloads');
-  const ext = path.extname(inputPath);
-  const baseName = path.basename(inputPath, ext);
-  const sanitizedName = sanitizeFilename(baseName);
-  const outputDir = path.join(baseDir, 'yt-divided', sanitizedName);
-  if (!fs.existsSync(outputDir)) {
-    fs.mkdirSync(outputDir, { recursive: true });
-  }
-  return outputDir;
+  const baseName = path.basename(inputPath, path.extname(inputPath));
+  return ensureSaveFolder('yt-divided', sanitizeFilename(baseName));
 }
 
 // First free name, so a second cut of the same video never replaces the first one.
@@ -259,7 +253,7 @@ function runSingleFfmpegJob(job, win, progressState) {
     const args = job.args;
     const jobStartedAt = Date.now();
 
-    if (win && !win.isDestroyed()) win.webContents.send('divide-status', `[FFmpeg] Spawning: ${ffmpegPath} ${args.join(' ')}`);
+    console.log('[divider]', ffmpegPath, args.join(' '));
     const proc = spawn(ffmpegPath, args, { windowsHide: true });
     ctx.registerProcess(proc, { isYtDlp: false, group: 'divide' });
     let stderr = '';
@@ -344,13 +338,18 @@ async function runFfmpegQueue(jobs, win) {
     while (nextIdx < total) {
       const i = nextIdx++;
       const job = jobs[i];
-      if (win && !win.isDestroyed()) win.webContents.send('divide-status', `[Job ${i + 1}/${total}] Running: ${job.label}`);
+      if (win && !win.isDestroyed()) win.webContents.send('divide-status', total > 1 ? `${job.label} (${i + 1} of ${total})` : job.label);
+      const progressState = {
+        onJobProgress: (pct) => {
+          progresses[i] = pct;
+          emitProgress();
+        }
+      };
       try {
-        const out = await runSingleFfmpegJob(job, win, {
-          onJobProgress: (pct) => {
-            progresses[i] = pct;
-            emitProgress();
-          }
+        const out = await runSingleFfmpegJob(job, win, progressState).catch((err) => {
+          if (err.cancelled || !job.fallbackArgs) throw err;
+          console.warn('[divider] The graphics card could not encode this video, using the processor:', err.message);
+          return runSingleFfmpegJob({ ...job, args: job.fallbackArgs }, win, progressState);
         });
         progresses[i] = 100;
         emitProgress();
@@ -373,8 +372,9 @@ async function runFfmpegQueue(jobs, win) {
   return filePaths;
 }
 
-function buildFastVideoEncodeArgs(reencodeExt, meta) {
-  const fastEncoder = typeof ctx.getCachedFastH264Encoder === 'function' ? ctx.getCachedFastH264Encoder() : null;
+// The graphics card when there is one, unless the caller asks for the processor
+function buildFastVideoEncodeArgs(reencodeExt, meta, { cpuOnly = false } = {}) {
+  const fastEncoder = !cpuOnly && typeof ctx.getCachedFastH264Encoder === 'function' ? ctx.getCachedFastH264Encoder() : null;
   const videoArgs = [];
   if (fastEncoder === 'h264_nvenc') {
     videoArgs.push('-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', '18', '-pix_fmt', 'yuv420p');
@@ -392,6 +392,15 @@ function buildFastVideoEncodeArgs(reencodeExt, meta) {
   const audioArgs = canCopyAac ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '192k'];
   const extraArgs = FASTSTART_EXTENSIONS.has(String(reencodeExt).toLowerCase()) ? ['-movflags', '+faststart'] : [];
   return [...videoArgs, ...audioArgs, ...extraArgs];
+}
+
+// An encoding job. Graphics cards refuse some sizes (NVENC stops at 4096 pixels), so those are done by the
+// processor in a second try.
+function encodeJob({ label, before, reencodeExt, meta, outputPath, duration }) {
+  const withEncoder = (options) => [...before, ...buildFastVideoEncodeArgs(reencodeExt, meta, options), outputPath];
+  const args = withEncoder();
+  const cpuArgs = withEncoder({ cpuOnly: true });
+  return { label, args, fallbackArgs: args.join(' ') === cpuArgs.join(' ') ? null : cpuArgs, outputPath, duration };
 }
 
 // IPC Handlers
@@ -440,14 +449,10 @@ ipcMain.on('divider-import-url', async (event, payload) => {
   }
 
   const cancelToken = typeof ctx.getDownloadCancelToken === 'function' ? ctx.getDownloadCancelToken() : null;
-  const baseDir = ctx.settings.downloadDir || app.getPath('downloads');
-  const sourcesDir = path.join(baseDir, 'yt-divided', 'sources');
-  
-  if (!fs.existsSync(sourcesDir)) {
-    fs.mkdirSync(sourcesDir, { recursive: true });
-  }
+  const sourcesDir = ctx.prepareDownloadFolder(win, '[DIVIDER IMPORT]', 'yt-divided', 'sources');
+  if (!sourcesDir) return;
 
-  const outPath = path.join(sourcesDir, '%(title).100B.%(ext)s');
+  const outPath = ctx.outputTemplate(sourcesDir, '%(title).100B.%(ext)s');
   const args = await ctx.buildVideoDownloadArgs({ url: url.trim(), quality, outPath });
   if ((cancelToken !== null && ctx.getDownloadCancelToken && cancelToken !== ctx.getDownloadCancelToken()) || ctx.ytDlpChannelSwitchInProgress) {
     return;
@@ -460,7 +465,7 @@ ipcMain.on('divider-import-url', async (event, payload) => {
   const downloadStartedAt = Date.now();
   let ytProcess;
   try {
-    ytProcess = spawn(ytDlpPath, args, { windowsHide: true });
+    ytProcess = spawn(ytDlpPath, args, ctx.getYtDlpSpawnOptions());
   } catch (err) {
     send('download-error', `[DIVIDER IMPORT] Failed to start yt-dlp: ${err.message}`);
     return;
@@ -468,8 +473,8 @@ ipcMain.on('divider-import-url', async (event, payload) => {
   ctx.registerYtDlpProcess(ytProcess, { group: 'divide' });
   const throttledProgress = ctx.createThrottledProgressSender(win, 'download-progress', 50);
   const output = createOutputTracker();
+  const errors = createErrorCollector();
   let finalPath = '';
-  let stderrTail = '';
   let settled = false;
 
   ytProcess.on('error', (err) => {
@@ -486,7 +491,7 @@ ipcMain.on('divider-import-url', async (event, payload) => {
 
   ytProcess.stderr.on('data', (data) => {
     const text = data.toString();
-    stderrTail = (stderrTail + text).slice(-4096);
+    errors.push(text);
     throttledProgress.push(text);
   });
   
@@ -515,12 +520,8 @@ ipcMain.on('divider-import-url', async (event, payload) => {
         send('download-error', `[DIVIDER IMPORT] Could not find completed download file.`);
       }
     } else {
-      const tailLine = stderrTail.trim().split(/\r?\n/).filter(Boolean).pop() || '';
-      if (typeof ctx.reportAbnormalDownloadExit === 'function') {
-        ctx.reportAbnormalDownloadExit(win, ytProcess, code, signal, '[DIVIDER IMPORT]', `[DIVIDER IMPORT] yt-dlp failed with code ${code}${tailLine ? `: ${tailLine}` : ''}`);
-      } else if (!ctx.wasProcessStopped(ytProcess)) {
-        send('download-error', `[DIVIDER IMPORT] yt-dlp failed with code ${code}${tailLine ? `: ${tailLine}` : ''}`);
-      }
+      const reason = describeYtDlpError(errors.end()) || `yt-dlp failed with code ${code}.`;
+      ctx.reportAbnormalDownloadExit(win, ytProcess, code, signal, '[DIVIDER IMPORT]', `[DIVIDER IMPORT] ${reason}`);
     }
   });
 });
@@ -547,7 +548,7 @@ ipcMain.on('divide-video', async (event, payload) => {
 
   isDivideBusy = true;
   const cancelToken = typeof ctx.getDownloadCancelToken === 'function' ? ctx.getDownloadCancelToken() : null;
-  send('divide-status', `[DIVIDER] Initializing video divider in ${mode.toUpperCase()} mode...`);
+  send('divide-status', 'Reading the video...');
   
   try {
     const opts = options || {};
@@ -578,7 +579,7 @@ ipcMain.on('divide-video', async (event, payload) => {
       if (FASTSTART_EXTENSIONS.has(ext.toLowerCase())) args.push('-movflags', '+faststart');
       args.push(outputPath);
       jobs.push({
-        label: 'Fast Split',
+        label: 'Cutting without re-encoding...',
         args,
         outputPath,
         duration
@@ -587,14 +588,15 @@ ipcMain.on('divide-video', async (event, payload) => {
       const outputPath = freeOutputPath(outputDir, `${sanitizedBase}_precise_cut`, reencodeExt);
       const startSec = Number(opts.startTimeSeconds);
       const duration = Number(opts.endTimeSeconds) - startSec;
-      const encodeArgs = buildFastVideoEncodeArgs(reencodeExt, null);
-      jobs.push({
-        label: 'Precise Split (Re-encode)',
+      jobs.push(encodeJob({
+        label: 'Cutting and re-encoding for an exact cut...',
         // Seeking before -i is just as exact when re-encoding, and skips decoding everything before the cut.
-        args: ['-y', '-ss', startSec.toFixed(3), '-i', inputPath, '-t', duration.toFixed(3), ...encodeArgs, outputPath],
+        before: ['-y', '-ss', startSec.toFixed(3), '-i', inputPath, '-t', duration.toFixed(3)],
+        reencodeExt,
+        meta: null,
         outputPath,
         duration
-      });
+      }));
     } else if (mode === 'chunks') {
       const seg = Number(opts.segmentTimeSeconds);
       if (!Number.isFinite(seg) || seg <= 0) {
@@ -620,7 +622,7 @@ ipcMain.on('divide-video', async (event, payload) => {
         throw cancelled;
       }
       jobs.push({
-        label: 'Equal Chunks Segmentation',
+        label: 'Splitting into equal parts...',
         args: ['-y', '-i', inputPath, '-c', 'copy', '-avoid_negative_ts', 'make_zero', '-f', 'segment', '-segment_time', String(seg), '-reset_timestamps', '1', outputPattern],
         isSegment: true,
         outputPattern: realPattern,
@@ -649,16 +651,17 @@ ipcMain.on('divide-video', async (event, payload) => {
         cancelled.cancelled = true;
         throw cancelled;
       }
-      const encodeArgs = buildFastVideoEncodeArgs(reencodeExt, meta);
       for (const region of regions) {
         if (!opts[region.key]) continue;
         const outputPath = path.join(outputDir, `${sanitizedBase}_${region.key}${reencodeExt}`);
-        jobs.push({
-          label: `Spatial Split: ${region.label}`,
-          args: ['-y', '-i', inputPath, '-vf', region.filter, ...encodeArgs, outputPath],
+        jobs.push(encodeJob({
+          label: `Cropping the ${region.label.toLowerCase()} half...`,
+          before: ['-y', '-i', inputPath, '-vf', region.filter],
+          reencodeExt,
+          meta,
           outputPath,
           duration: meta.duration
-        });
+        }));
       }
     }
 
@@ -667,19 +670,20 @@ ipcMain.on('divide-video', async (event, payload) => {
     }
     
     const filePaths = await runFfmpegQueue(jobs, win);
-    send('divide-status', `All splitting jobs completed successfully! Saved to: ${outputDir}`);
     send('divide-complete', { filePaths, outputDir });
     
     if (ctx.settings.autoOpenFolder) {
       ctx.openFolderOrRevealItem(outputDir);
     }
   } catch (err) {
+    let message = err.message || 'An error occurred during division.';
     if (err && err.cancelled) {
       send('divide-status', '[DIVIDER] Division cancelled.');
     } else {
       console.error('Divide error:', err);
+      if (/No such file/i.test(message) && !fs.existsSync(inputPath)) message = 'The video file is no longer there. Pick it again.';
     }
-    send('divide-error', err.message || 'An error occurred during division.');
+    send('divide-error', message);
   } finally {
     isDivideBusy = false;
   }

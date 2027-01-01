@@ -1,4 +1,7 @@
+import { cleanDestinationTitle, extractVideoId } from './download-helpers.js';
 import { escapeHtml, safeHttpUrl } from './html.js';
+
+export { extractVideoId };
 
 // Recents Logic
 export function getRecents() {
@@ -22,13 +25,6 @@ export function saveRecent(url, type, filePath) {
     console.warn('Could not persist recents:', err);
   }
   renderRecents();
-}
-
-export function extractVideoId(url) {
-  const regExp = /^.*(youtu.be\/|v\/|u\/\w\/|embed\/|watch\?v=|\&v=)([^#\&\?]*).*/;
-  const match = url.match(regExp);
-  // Video ids are 11 chars of [A-Za-z0-9_-]; anything else must never reach an src/innerHTML string
-  return (match && /^[A-Za-z0-9_-]{11}$/.test(match[2])) ? match[2] : null;
 }
 
 // One live binding per element: the completion cards reuse the same persistent thumb element for
@@ -126,6 +122,11 @@ export function renderRecents() {
     const itemUrl = String(item.url || '');
     const itemType = String(item.type || '');
     const itemDate = String(item.date || '');
+    const itemPath = String(item.filePath || '');
+    const itemName = cleanDestinationTitle(itemPath);
+    const webUrl = safeHttpUrl(itemUrl);
+    let site = '';
+    try { site = webUrl ? new URL(webUrl).hostname.replace(/^www\./, '') : ''; } catch { /* not a link */ }
     const videoId = extractVideoId(itemUrl);
     const isInstagram = itemUrl.includes('instagram.com') || itemUrl.includes('instagr.am') || itemType.startsWith('ig-');
     
@@ -148,10 +149,11 @@ export function renderRecents() {
     li.innerHTML = `
       <div class="recent-thumb-drag" title="${escapeHtml(thumbTitle)}">${thumbnailHtml}</div>
       <div class="recent-details">
-        <button type="button" class="recent-url" title="${escapeHtml(itemUrl)}">${escapeHtml(itemUrl)}</button>
+        <button type="button" class="recent-url" title="${escapeHtml(itemPath ? `Show in folder: ${itemPath}` : itemUrl)}">${itemName ? escapeHtml(itemName) : escapeHtml(itemUrl)}</button>
         <div class="recent-meta">
           <span class="badge">${escapeHtml(itemType.toUpperCase())}</span>
           <span>${escapeHtml(itemDate)}</span>
+          ${site ? `<button type="button" class="recent-source" title="Open ${escapeHtml(webUrl)}">${escapeHtml(site)}</button>` : ''}
         </div>
       </div>
     `;
@@ -161,14 +163,13 @@ export function renderRecents() {
       bindRecentThumbnailActions(dragEl, item.filePath);
     }
 
-    const urlEl = li.querySelector('.recent-url');
-    if (urlEl) {
-      urlEl.addEventListener('click', () => {
-        const safeUrl = safeHttpUrl(itemUrl);
-        if (safeUrl) window.electronAPI.openExternalUrl(safeUrl);
-        else if (item.filePath) window.electronAPI.openFolder(item.filePath); // compressed files have a path, not a link
-      });
-    }
+    li.querySelector('.recent-url')?.addEventListener('click', () => {
+      if (itemPath) window.electronAPI.openFolder(itemPath);
+      else if (webUrl) window.electronAPI.openExternalUrl(webUrl);
+    });
+    li.querySelector('.recent-source')?.addEventListener('click', () => {
+      window.electronAPI.openExternalUrl(webUrl);
+    });
 
     frag.appendChild(li);
   });

@@ -102,31 +102,6 @@ describe('Dependency Auto-Updates & Real-time Notification System', () => {
     assert.strictEqual(parseVersion(gitTagOutput), 'n5.1.2');
   });
 
-  test('FFmpeg download URL helper produces valid release URLs', () => {
-    function getFfmpegDownloadUrl(version, platform = 'win32', arch = 'x64') {
-      const v = version || '6.1';
-      if (platform === 'win32') {
-        const archStr = arch === 'arm64' ? 'arm64' : (arch === 'ia32' ? 'win-32' : 'win-64');
-        return `https://github.com/ffbinaries/ffbinaries-prebuilt/releases/download/v${v}/ffmpeg-${v}-${archStr}.zip`;
-      }
-      if (platform === 'darwin') {
-        const archStr = arch === 'arm64' ? 'osx-arm-64' : 'osx-64';
-        return `https://github.com/ffbinaries/ffbinaries-prebuilt/releases/download/v${v}/ffmpeg-${v}-${archStr}.zip`;
-      }
-      const archStr = arch === 'arm64' ? 'linux-arm-64' : (arch === 'arm' ? 'linux-armhf-32' : 'linux-64');
-      return `https://github.com/ffbinaries/ffbinaries-prebuilt/releases/download/v${v}/ffmpeg-${v}-${archStr}.zip`;
-    }
-
-    const winUrl = getFfmpegDownloadUrl('6.1', 'win32', 'x64');
-    assert.strictEqual(winUrl, 'https://github.com/ffbinaries/ffbinaries-prebuilt/releases/download/v6.1/ffmpeg-6.1-win-64.zip');
-
-    const macUrl = getFfmpegDownloadUrl('6.1', 'darwin', 'arm64');
-    assert.strictEqual(macUrl, 'https://github.com/ffbinaries/ffbinaries-prebuilt/releases/download/v6.1/ffmpeg-6.1-osx-arm-64.zip');
-
-    const linuxUrl = getFfmpegDownloadUrl('6.1', 'linux', 'x64');
-    assert.strictEqual(linuxUrl, 'https://github.com/ffbinaries/ffbinaries-prebuilt/releases/download/v6.1/ffmpeg-6.1-linux-64.zip');
-  });
-
   test('compareVersions accurately compares semver and protects against downgrades', () => {
     // Avoid require('../src/main/deps') — it loads electron and flakes when the Electron
     // postinstall fails on windows-latest. Normalize CRLF so the extract works on CI.

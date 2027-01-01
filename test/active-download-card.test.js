@@ -92,7 +92,12 @@ describe('renderer/download-helpers.js', () => {
   });
 
   test('formatCompleteBadge and formatErrorSummary format cleanly', () => {
-    assert.strictEqual(helpers.formatCompleteBadge('video', 'video', 'a.mp4', { videoFormat: 'mkv' }), 'MKV');
+    // The badge names the file that was saved, not the format that was asked for
+    assert.strictEqual(helpers.formatCompleteBadge('video', 'video', 'a.mp4', { videoFormat: 'mkv' }), 'MP4');
+    assert.strictEqual(helpers.formatCompleteBadge('video', 'video', '', { videoFormat: 'mkv' }), 'MKV');
+    assert.strictEqual(helpers.formatCompleteBadge('instagram', 'ig-audio', 'a.flac', { audioFormat: 'flac' }), 'IG FLAC');
+    assert.strictEqual(helpers.formatCompleteBadge('clipper', 'clip', 'a.webm', {}), 'CLIP WEBM');
+    assert.strictEqual(helpers.formatCompleteBadge('subtitles', 'subtitles', 'a.en.srt', {}), 'SRT');
     assert.strictEqual(helpers.formatCompleteBadge('audio', 'stream-audio', 'a.mp3', { audioFormat: 'mp3' }), 'STREAM AUDIO');
     assert.strictEqual(helpers.formatCompleteBadge('twitch', 'twitch', 'vod.ts', {}), 'TWITCH TS');
 

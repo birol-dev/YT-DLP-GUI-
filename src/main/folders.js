@@ -111,6 +111,22 @@ function openFolderOrRevealItem(targetPath) {
   }
 }
 
+/**
+ * Creates a folder below the save location from Settings and returns it. Throws an error the user can act
+ * on when that is not possible, for example because the drive is not connected.
+ */
+function ensureSaveFolder(...subFolders) {
+  const baseDir = ctx.settings.downloadDir || app.getPath('downloads');
+  const dir = path.join(baseDir, ...subFolders);
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch (err) {
+    console.error('The save location cannot be used:', err.message);
+    throw new Error(`The folder ${baseDir} cannot be used. Check Base Save Location in Settings.`);
+  }
+  return dir;
+}
+
 function normalizeExistingFilePath(filePath) {
   if (!filePath || typeof filePath !== 'string') return '';
   const normalized = path.normalize(filePath.trim().replace(/^["']+|["']+$/g, ''));
@@ -173,12 +189,20 @@ ipcMain.on('open-folder', (event, filePath) => {
   openFolderOrRevealItem(filePath);
 });
 
-ipcMain.on('open-file', (_event, filePath) => {
+ipcMain.on('open-file', (event, filePath) => {
   const resolved = normalizeExistingFilePath(filePath);
-  if (!resolved) return;
-  shell.openPath(resolved).catch((err) => {
-    console.error('Failed to open file:', err);
-  });
+  const notify = (message, detail) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (win) dialog.showMessageBox(win, { type: 'info', title: 'YT-DLP GUI', message, detail }).catch(() => {});
+  };
+  if (!resolved) {
+    notify('This file is no longer there.', `${filePath}\n\nIt was probably moved, renamed or deleted.`);
+    return;
+  }
+  // openPath does not reject: it resolves with a message when nothing could open the file
+  shell.openPath(resolved).then((problem) => {
+    if (problem) notify('This file could not be opened.', problem);
+  }).catch((err) => console.error('Failed to open file:', err));
 });
 
 ipcMain.on('open-download-folder', (event, type) => {
@@ -217,6 +241,7 @@ ctx.detectedLinuxFileManager = detectedLinuxFileManager;
 ctx.getLinuxFileManager = getLinuxFileManager;
 ctx.openDirectoryDirectly = openDirectoryDirectly;
 ctx.openFolderOrRevealItem = openFolderOrRevealItem;
+ctx.ensureSaveFolder = ensureSaveFolder;
 ctx.normalizeExistingFilePath = normalizeExistingFilePath;
 ctx.getFileDragIconPath = getFileDragIconPath;
-module.exports = { FILE_DRAG_ICON_PNG, cachedFileDragIconPath, detectedLinuxFileManager, getLinuxFileManager, openDirectoryDirectly, openFolderOrRevealItem, normalizeExistingFilePath, getFileDragIconPath };
+module.exports = { FILE_DRAG_ICON_PNG, cachedFileDragIconPath, detectedLinuxFileManager, getLinuxFileManager, openDirectoryDirectly, openFolderOrRevealItem, ensureSaveFolder, normalizeExistingFilePath, getFileDragIconPath };

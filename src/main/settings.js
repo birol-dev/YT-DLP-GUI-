@@ -13,6 +13,14 @@ let settingsFilePath = '';
 let settingsDirty = false;
 let writeChain = Promise.resolve();
 
+// The few countries that measure the weather in Fahrenheit
+const FAHRENHEIT_COUNTRIES = ['US', 'BS', 'BZ', 'KY', 'PW', 'LR', 'FM', 'MH'];
+
+function defaultTempFormat() {
+  const country = typeof app.getLocaleCountryCode === 'function' ? app.getLocaleCountryCode() : '';
+  return FAHRENHEIT_COUNTRIES.includes(country) ? 'fahrenheit' : 'celsius';
+}
+
 function initSettings() {
   settingsFilePath = path.join(app.getPath('userData'), 'settings.json');
   const defaultSettings = {
@@ -30,7 +38,7 @@ function initSettings() {
     weatherCity: '',
     weatherLat: null,
     weatherLon: null,
-    tempFormat: 'fahrenheit',
+    tempFormat: defaultTempFormat(),
     acoustidKey: '',
     acrcloudKey: '',
     acrcloudSecret: '',

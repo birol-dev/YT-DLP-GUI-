@@ -1,3 +1,4 @@
+import { validateUrlInput } from './download.js';
 import { state } from './state.js';
 import { escapeHtml, safeHttpUrl } from './html.js';
 
@@ -138,14 +139,21 @@ if (btnMusicFinderBrowse) {
   });
 }
 
+// Cancel click. The main process answers with scan-error once the scan has stopped.
+const btnMusicFinderCancel = document.getElementById('btn-musicfinder-cancel');
+if (btnMusicFinderCancel) {
+  btnMusicFinderCancel.addEventListener('click', async () => {
+    btnMusicFinderCancel.disabled = true;
+    try { await window.electronAPI.cancelScan(); } finally { btnMusicFinderCancel.disabled = false; }
+  });
+}
+
 // URL scan click
 if (btnMusicFinderScanUrl) {
   btnMusicFinderScanUrl.addEventListener('click', () => {
     if (isScanningMusic) return;
-    const url = musicFinderUrlInput.value.trim();
-    if (!url) return;
-    
-    startYoutubeUrlScan(url);
+    const url = validateUrlInput(musicFinderUrlInput, 'video URL');
+    if (url) startYoutubeUrlScan(url);
   });
 }
 
@@ -173,12 +181,25 @@ if (btnMusicFinderErrorDismiss) {
   });
 }
 
+// A new scan starts from an empty log and bar, and says truthfully what leaves the computer
+function resetScanProgress() {
+  if (musicFinderStepLog) musicFinderStepLog.innerHTML = '';
+  if (musicFinderProgressFill) musicFinderProgressFill.style.width = '0%';
+  if (musicFinderProgressPercent) musicFinderProgressPercent.textContent = '0%';
+  const note = document.getElementById('musicfinder-privacy-note');
+  if (note) {
+    note.textContent = getActiveServiceLabel() === 'ACRCloud'
+      ? 'Short audio samples are sent to ACRCloud, never the whole file.'
+      : 'Only audio fingerprints are sent to AcoustID, never the file itself.';
+  }
+}
+
 // Start local scan
 export function startLocalFileScan(filePath) {
   isScanningMusic = true;
   
   showMusicFinderState('loading');
-  if (musicFinderStepLog) musicFinderStepLog.innerHTML = '';
+  resetScanProgress();
   
   appendScanLog(`Scanning local file: ${filePath}`);
   window.electronAPI.scanLocalFile(filePath);
@@ -189,9 +210,9 @@ export function startYoutubeUrlScan(url) {
   isScanningMusic = true;
   
   showMusicFinderState('loading');
-  if (musicFinderStepLog) musicFinderStepLog.innerHTML = '';
+  resetScanProgress();
   
-  appendScanLog(`Processing YouTube URL: ${url}`);
+  appendScanLog(`Processing URL: ${url}`);
   window.electronAPI.scanYoutubeUrl(url);
 }
 
@@ -211,6 +232,10 @@ window.electronAPI.onScanError((error) => {
   // (yt-dlp channel switch, download cancel); ignore it while no scan is running.
   if (!isScanningMusic) return;
   isScanningMusic = false;
+  if (/user cancelled/i.test(String(error || ''))) {
+    showMusicFinderState('input'); // the link stays in its box
+    return;
+  }
   if (musicFinderErrorText) {
     musicFinderErrorText.textContent = error;
   }

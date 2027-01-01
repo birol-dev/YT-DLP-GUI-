@@ -17,6 +17,34 @@ export function cleanDestinationTitle(rawPath) {
   return cleaned || stem;
 }
 
+const YOUTUBE_HOST_RE = /^(?:[\w-]+\.)*(?:youtube\.com|youtube-nocookie\.com|youtu\.be)$/i;
+
+function parseLink(url) {
+  const text = String(url || '').trim();
+  try {
+    return new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`);
+  } catch {
+    return null;
+  }
+}
+
+/** The 11-character id of a YouTube link (watch, youtu.be, Shorts, live, embed), or null. */
+export function extractVideoId(url) {
+  const link = parseLink(url);
+  if (!link || !YOUTUBE_HOST_RE.test(link.hostname)) return null;
+  const id = /youtu\.be$/i.test(link.hostname)
+    ? link.pathname.split('/')[1]
+    : link.searchParams.get('v') || (link.pathname.match(/^\/(?:shorts|live|embed|v)\/([^/]+)/) || [])[1];
+  // Anything else must never reach an src/innerHTML string
+  return /^[A-Za-z0-9_-]{11}$/.test(id || '') ? id : null;
+}
+
+/** True for a link that names one video and the playlist it was opened from (watch?v=...&list=...). */
+export function isVideoInPlaylist(url) {
+  const link = parseLink(url);
+  return !!link && !!link.searchParams.get('list') && !!extractVideoId(url);
+}
+
 function normalizeStat(val) {
   const s = (val || '').trim();
   if (!s || /^unknown/i.test(s)) return '';
@@ -127,29 +155,28 @@ export function resolveCompleteCardTarget(type, activeTab) {
   return 'video';
 }
 
+// The badge names the format of the file that was saved. The setting only stands in when the file is not
+// known: a site without separate streams gives an MP4 whatever was chosen.
 export function formatCompleteBadge(targetKey, type, filePath, settings = {}) {
   if (type === 'stream-audio') return 'STREAM AUDIO';
   if (type === 'stream-video') return 'STREAM VIDEO';
-  if (targetKey === 'video') {
-    return (settings.videoFormat || 'mp4').toUpperCase();
+  const extension = (/\.([a-z0-9]{2,5})$/i.exec(filePath || '') || [])[1] || '';
+  const isAudio = targetKey === 'audio' || String(type || '').includes('audio');
+  const format = (extension || (isAudio ? settings.audioFormat || 'mp3' : settings.videoFormat || 'mp4')).toUpperCase();
+  if (targetKey === 'subtitles') return extension.toUpperCase() || 'SUBTITLES';
+  if (targetKey === 'instagram') return `IG ${format}`;
+  if (targetKey === 'clipper') return `CLIP ${format}`;
+  if (targetKey === 'twitch') return extension ? `TWITCH ${format}` : 'TWITCH';
+  return format;
+}
+
+/** What the finished download card says. A playlist can be saved without its deleted or private videos. */
+export function describeCompletion({ alreadyExisted, listLength = 0, failedCount = 0 } = {}) {
+  if (failedCount > 0) {
+    return `Saved ${listLength - failedCount} of ${listLength}. The rest are private, deleted or blocked (see the log).`;
   }
-  if (targetKey === 'audio') {
-    return (settings.audioFormat || 'mp3').toUpperCase();
-  }
-  if (targetKey === 'subtitles') {
-    return 'VTT / SRT';
-  }
-  if (targetKey === 'instagram') {
-    return (type && type.includes('audio')) ? 'IG MP3' : 'IG MP4';
-  }
-  if (targetKey === 'clipper') {
-    return (type && type.includes('audio')) ? 'CLIP MP3' : 'CLIP MP4';
-  }
-  if (targetKey === 'twitch') {
-    const ext = filePath ? filePath.split('.').pop() : '';
-    return ext && ext.length <= 5 ? `TWITCH ${ext.toUpperCase()}` : 'TWITCH';
-  }
-  return (settings.videoFormat || 'mp4').toUpperCase();
+  if (alreadyExisted) return 'Already downloaded — existing file kept';
+  return listLength > 1 ? `Download complete! ${listLength} files saved.` : 'Download complete!';
 }
 
 export function formatErrorSummary(rawError) {
@@ -170,4 +197,11 @@ export function formatErrorSummary(rawError) {
     return text.slice(0, 139).trimEnd() + '…';
   }
   return text;
+}
+
+/** The part after the summary: what the user can do about the error. */
+export function formatErrorAdvice(rawError) {
+  const summary = formatErrorSummary(rawError);
+  const collapsed = String(rawError || '').replace(/\s+/g, ' ').trim();
+  return collapsed.startsWith(summary) ? collapsed.slice(summary.length).trim() : '';
 }

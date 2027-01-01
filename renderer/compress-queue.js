@@ -40,15 +40,6 @@ const rows = new Map();
 const dragBindings = new WeakMap();
 const reportedJobs = new Set();
 
-function formatSizeMB(bytes) {
-  const num = Number(bytes);
-  if (!Number.isFinite(num) || num <= 0) return '--';
-  if (num < 1000) return `${Math.round(num)} B`;
-  if (num < 1000000) return `${(num / 1000).toFixed(1)} KB`;
-  if (num < 1000000000) return `${(num / 1000000).toFixed(1)} MB`;
-  return `${(num / 1000000000).toFixed(2)} GB`;
-}
-
 /* ------------------------------- helpers -------------------------------- */
 
 function clampPercent(value) {
@@ -410,8 +401,8 @@ function updateRow(entry, job) {
     const sign = saved >= 0 ? '−' : '+';
     entry.sizesEl.hidden = false;
     entry.sizesEl.textContent = saved === 0
-      ? `${formatSizeMB(job.inputSize)} → ${formatSizeMB(job.outputSize)} (same size)`
-      : `${formatSizeMB(job.inputSize)} → ${formatSizeMB(job.outputSize)} (${sign}${Math.abs(saved)} %)`;
+      ? `${formatBytes(job.inputSize)} → ${formatBytes(job.outputSize)} (same size)`
+      : `${formatBytes(job.inputSize)} → ${formatBytes(job.outputSize)} (${sign}${Math.abs(saved)} %)`;
     entry.sizesEl.dataset.saved = String(saved);
     entry.sizesEl.classList.toggle('is-shrunk', saved > 0);
   } else {

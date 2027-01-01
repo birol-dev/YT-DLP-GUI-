@@ -6,7 +6,14 @@ const fs = require('fs');
 const https = require('https');
 const os = require('os');
 const ctx = require('./ctx');
-const { isTemporaryDownloadPath, createOutputTracker } = require('./ytdlp-output');
+const { ensureSaveFolder } = require('./folders');
+const {
+  isTemporaryDownloadPath,
+  createOutputTracker,
+  createErrorCollector,
+  describeYtDlpError,
+  countFailedVideos
+} = require('./ytdlp-output');
 
 function safeSend(win, channel, payload) {
   if (win && !win.isDestroyed()) {
@@ -87,47 +94,140 @@ function reportAbnormalDownloadExit(win, proc, code, signal, label, failureMessa
 
 ipcMain.handle('copy-to-clipboard', async (_event, text) => {
   if (typeof text === 'string') {
-    clipboard.writeText(text);
+    await clipboard.writeText(text); // a promise since Electron 44
     return true;
   }
   return false;
 });
 
-async function buildVideoDownloadArgs({ url, quality, outPath }) {
-  const videoFormat = ctx.settings.videoFormat || 'mp4';
-  let formatStr = '';
-  let mergeFormat = '';
-
-  // The fallbacks honour the chosen quality too; "<=?" also accepts formats with no known height.
-  if (videoFormat === 'webm') {
-    formatStr = `bestvideo[ext=webm][height<=${quality}]+bestaudio[ext=webm]/best[ext=webm][height<=?${quality}]/best[height<=?${quality}]/best`;
-    mergeFormat = 'webm';
-  } else if (videoFormat === 'mkv') {
-    formatStr = `bestvideo[height<=${quality}]+bestaudio/best[height<=?${quality}]/best`;
-    mergeFormat = 'mkv';
-  } else {
-    // Default: mp4 (H.264 + M4A) for After Effects/Premiere Pro compatibility
-    formatStr = `bestvideo[vcodec^=avc1][height<=${quality}]+bestaudio[ext=m4a]/best[ext=mp4][height<=?${quality}]/best[height<=?${quality}]/best`;
-    mergeFormat = 'mp4';
+// The folder a download goes to, or '' after telling the user why it cannot be used. An unplugged drive
+// used to leave the download card waiting forever.
+function prepareDownloadFolder(win, label, ...subFolders) {
+  try {
+    return ensureSaveFolder(...subFolders);
+  } catch (err) {
+    safeSend(win, 'download-error', `${label} ${err.message}`);
+    return '';
   }
-  
-  const runtimePrefix = typeof ctx.getYtDlpRuntimePrefixArgs === 'function' ? ctx.getYtDlpRuntimePrefixArgs() : [];
-  const hasFfmpegLoc = runtimePrefix.includes('--ffmpeg-location');
-  const args = [
-    ...runtimePrefix,
-    '-f', formatStr,
-    '--merge-output-format', mergeFormat,
+}
+
+// yt-dlp reads "%" in the output path as a placeholder, so a folder like "50% done" needs it doubled.
+function outputTemplate(dir, fileName) {
+  return path.join(dir.replace(/%/g, '%%'), fileName);
+}
+
+// Some sites use the whole post as the title, and Windows refuses paths over 259 characters. The 30 are
+// for what yt-dlp adds while it works: format id, extension and ".part".
+function titleTemplate(dir) {
+  const room = Math.max(40, Math.min(150, 259 - dir.length - 30));
+  return outputTemplate(dir, `%(title).${room}s.%(ext)s`);
+}
+
+// The format choice for a video of at most `quality`. "res" is the short side, so 1080p means 1920x1080
+// or 1080x1920; a limit on the height gave vertical videos less than half of the chosen quality.
+function videoFormatArgs(quality) {
+  const container = ctx.settings.videoFormat || 'mp4';
+  const formats = {
+    webm: 'bestvideo[ext=webm]+bestaudio[ext=webm]/best[ext=webm]/best/bestvideo+bestaudio',
+    mkv: 'bestvideo+bestaudio/best',
+    // H.264 + M4A, which After Effects and Premiere Pro open without converting
+    mp4: 'bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/best[ext=mp4]/best/bestvideo+bestaudio'
+  };
+  return [
+    '-f', formats[container] || formats.mp4,
+    '-S', `res:${parseInt(quality, 10) || 1080}`,
+    '--merge-output-format', formats[container] ? container : 'mp4'
+  ];
+}
+
+// "best" covers sites that only have files with picture and sound together.
+function audioFormatArgs() {
+  const audioFormat = ctx.settings.audioFormat || 'mp3';
+  const args = ['-f', 'bestaudio/best', '-x', '--audio-format', audioFormat];
+  if (audioFormat === 'mp3') args.push('--audio-quality', '0'); // the best variable bitrate
+  return args;
+}
+
+// What every yt-dlp call needs up front: where FFmpeg is and how to run JavaScript.
+function runtimeArgs() {
+  const args = typeof ctx.getYtDlpRuntimePrefixArgs === 'function' ? ctx.getYtDlpRuntimePrefixArgs() : [];
+  if (!args.includes('--ffmpeg-location') && fs.existsSync(ctx.localFfmpeg)) {
+    args.push('--ffmpeg-location', ctx.localBinDir);
+  }
+  return args;
+}
+
+async function buildVideoDownloadArgs({ url, quality, outPath }) {
+  return await ctx.appendYtDlpCookieArgs([
+    ...runtimeArgs(),
+    ...videoFormatArgs(quality),
     '--concurrent-fragments', '8',
     '-o', outPath,
     '--no-mtime',
-  ];
+    '--', url
+  ]);
+}
 
-  if (!hasFfmpegLoc && fs.existsSync(ctx.localFfmpeg)) {
-    args.push('--ffmpeg-location', ctx.localBinDir);
-  }
+/**
+ * Runs one yt-dlp download and reports it to the window: its log while it works, then the finished file
+ * or the reason it failed.
+ * @param {{ args: string[], dir: string, label: string, type: string, url: string,
+ *           describeFailure?: (code: number, errors: string[]) => string }} job
+ */
+function runDownload(win, { args, dir, label, type, url, describeFailure }) {
+  const downloadStartedAt = Date.now();
+  const ytProcess = spawn(ctx.getYtDlpPath(), args, ctx.getYtDlpSpawnOptions());
+  ctx.registerYtDlpProcess(ytProcess);
+  const throttledProgress = ctx.createThrottledProgressSender(win, 'download-progress', 50);
+  const output = createOutputTracker();
+  const errors = createErrorCollector();
+  let settled = false;
 
-  args.push('--', url);
-  return await ctx.appendYtDlpCookieArgs(args);
+  ytProcess.on('error', (err) => {
+    if (settled) return;
+    settled = true;
+    throttledProgress.flush();
+    safeSend(win, 'download-error', `${label} Failed to start yt-dlp: ${err.message}`);
+  });
+  ytProcess.stdout.on('data', (data) => {
+    const text = data.toString();
+    throttledProgress.push(text);
+    output.push(text);
+  });
+  ytProcess.stderr.on('data', (data) => {
+    const text = data.toString();
+    throttledProgress.push(text);
+    errors.push(text);
+  });
+  ytProcess.on('close', (code, signal) => {
+    if (settled) return;
+    settled = true;
+    throttledProgress.flush();
+    const finished = output.end();
+    const reasons = errors.end();
+    const stopped = code === null || ctx.wasProcessStopped(ytProcess);
+    // One deleted or private video makes yt-dlp end with an error, although it saved all the others.
+    const savedRestOfList = !stopped && output.listLength > 1 && !!finished.filePath && fs.existsSync(finished.filePath);
+
+    if (code === 0 || savedRestOfList) {
+      const filePath = resolveFinalDownloadPath(finished.filePath, dir, downloadStartedAt);
+      safeSend(win, 'download-complete', {
+        type,
+        url,
+        status: 'Success',
+        filePath,
+        alreadyExisted: finished.existed,
+        listLength: output.listLength,
+        failedCount: code === 0 ? 0 : Math.min(output.listLength - 1, countFailedVideos(reasons))
+      });
+      if (ctx.settings.autoOpenFolder && filePath) ctx.openFolderOrRevealItem(filePath);
+      return;
+    }
+    const failure = describeFailure && !stopped
+      ? describeFailure(code, reasons)
+      : `${label} ${describeYtDlpError(reasons) || `Download failed with code ${code}.`}`;
+    reportAbnormalDownloadExit(win, ytProcess, code, signal, label, failure);
+  });
 }
 
 ipcMain.handle('probe-playlist', async (_event, url) => {
@@ -188,7 +288,7 @@ ipcMain.handle('probe-playlist', async (_event, url) => {
 });
 
 ipcMain.on('download-video', async (event, payload) => {
-  const { url, quality } = payload || {};
+  const { url, quality, noPlaylist } = payload || {};
   const win = BrowserWindow.fromWebContents(event.sender);
   if (ctx.isYtDlpSwitchInProgress(win, 'download-error')) return;
   if (!url || typeof url !== 'string' || !url.trim()) {
@@ -196,58 +296,19 @@ ipcMain.on('download-video', async (event, payload) => {
     return;
   }
   const cancelToken = downloadCancelToken;
+  const dir = prepareDownloadFolder(win, '[VIDEO]', 'yt-videos');
+  if (!dir) return;
 
-  const baseDir = ctx.settings.downloadDir || app.getPath('downloads');
-  const videoDir = path.join(baseDir, 'yt-videos');
-  
-  if (!fs.existsSync(videoDir)) fs.mkdirSync(videoDir, { recursive: true });
-
-  const outPath = path.join(videoDir, '%(title)s.%(ext)s');
-  const args = await buildVideoDownloadArgs({ url, quality, outPath });
+  const args = await buildVideoDownloadArgs({ url, quality, outPath: titleTemplate(dir) });
+  if (noPlaylist) args.unshift('--no-playlist');
   if (cancelToken !== downloadCancelToken || ctx.ytDlpChannelSwitchInProgress) return;
-  const videoFormat = ctx.settings.videoFormat || 'mp4';
 
-  safeSend(win, 'download-status', `[VIDEO] Starting download in ${videoFormat.toUpperCase()} format for ${url}...`);
-  
-  const ytDlpPath = ctx.getYtDlpPath();
-  const downloadStartedAt = Date.now();
-  const ytProcess = spawn(ytDlpPath, args, { windowsHide: true });
-  ctx.registerYtDlpProcess(ytProcess);
-  const throttledProgress = ctx.createThrottledProgressSender(win, 'download-progress', 50);
-  const output = createOutputTracker();
-  let finalPath = '';
-  let settled = false;
-
-  ytProcess.on('error', (err) => {
-    if (settled) return;
-    settled = true;
-    throttledProgress.flush();
-    safeSend(win, 'download-error', `[VIDEO] Failed to start yt-dlp: ${err.message}`);
-  });
-  ytProcess.stdout.on('data', (data) => {
-    const text = data.toString();
-    throttledProgress.push(text);
-    output.push(text);
-  });
-  ytProcess.stderr.on('data', (data) => throttledProgress.push(data.toString()));
-  ytProcess.on('close', (code, signal) => {
-    if (settled) return;
-    settled = true;
-    throttledProgress.flush();
-    if (code === 0) {
-      const finished = output.end();
-      finalPath = resolveFinalDownloadPath(finished.filePath, videoDir, downloadStartedAt);
-      safeSend(win, 'download-complete', { type: 'video', url, status: 'Success', filePath: finalPath, alreadyExisted: finished.existed });
-      if (ctx.settings.autoOpenFolder && finalPath) {
-        ctx.openFolderOrRevealItem(finalPath);
-      }
-    }
-    else reportAbnormalDownloadExit(win, ytProcess, code, signal, '[VIDEO]', `[VIDEO] Download failed with code ${code}`);
-  });
+  safeSend(win, 'download-status', `[VIDEO] Starting download in ${(ctx.settings.videoFormat || 'mp4').toUpperCase()} format for ${url}...`);
+  runDownload(win, { args, dir, label: '[VIDEO]', type: 'video', url });
 });
 
 ipcMain.on('download-audio', async (event, payload) => {
-  const { url } = payload || {};
+  const { url, noPlaylist } = payload || {};
   const win = BrowserWindow.fromWebContents(event.sender);
   if (ctx.isYtDlpSwitchInProgress(win, 'download-error')) return;
   if (!url || typeof url !== 'string' || !url.trim()) {
@@ -255,86 +316,49 @@ ipcMain.on('download-audio', async (event, payload) => {
     return;
   }
   const cancelToken = downloadCancelToken;
+  const dir = prepareDownloadFolder(win, '[AUDIO]', 'yt-audios');
+  if (!dir) return;
 
-  const baseDir = ctx.settings.downloadDir || app.getPath('downloads');
-  const audioDir = path.join(baseDir, 'yt-audios');
-  
-  if (!fs.existsSync(audioDir)) fs.mkdirSync(audioDir, { recursive: true });
-
-  const outPath = path.join(audioDir, '%(title)s.%(ext)s');
-  
-  // Dynamic audio format selection based on settings
-  const audioFormat = ctx.settings.audioFormat || 'mp3';
-  const runtimePrefix = typeof ctx.getYtDlpRuntimePrefixArgs === 'function' ? ctx.getYtDlpRuntimePrefixArgs() : [];
-  const hasFfmpegLoc = runtimePrefix.includes('--ffmpeg-location');
-  
-  const args = [
-    ...runtimePrefix,
-    '-f', 'bestaudio',
-    '-x',
-    '--audio-format', audioFormat,
+  const args = await ctx.appendYtDlpCookieArgs([
+    ...runtimeArgs(),
+    ...audioFormatArgs(),
     '--concurrent-fragments', '8',
-  ];
-
-  if (audioFormat === 'mp3') {
-    // Add VBR quality 0 for highest MP3 compression quality
-    args.push('--audio-quality', '0');
-  }
-
-  args.push(
-    '-o', outPath,
-    '--no-mtime'
-  );
-
-  if (!hasFfmpegLoc && fs.existsSync(ctx.localFfmpeg)) {
-    args.push('--ffmpeg-location', ctx.localBinDir);
-  }
-
-  args.push('--', url);
-  const finalArgs = await ctx.appendYtDlpCookieArgs(args);
+    '-o', titleTemplate(dir),
+    '--no-mtime',
+    '--', url
+  ]);
+  if (noPlaylist) args.unshift('--no-playlist');
   if (cancelToken !== downloadCancelToken || ctx.ytDlpChannelSwitchInProgress) return;
 
-  safeSend(win, 'download-status', `[AUDIO] Starting extraction to ${audioFormat.toUpperCase()} format for ${url}...`);
-  
-  const ytDlpPath = ctx.getYtDlpPath();
-  const downloadStartedAt = Date.now();
-  const ytProcess = spawn(ytDlpPath, finalArgs, { windowsHide: true });
-  ctx.registerYtDlpProcess(ytProcess);
-  const throttledProgress = ctx.createThrottledProgressSender(win, 'download-progress', 50);
-  const output = createOutputTracker();
-  let finalPath = '';
-  let settled = false;
-
-  ytProcess.on('error', (err) => {
-    if (settled) return;
-    settled = true;
-    throttledProgress.flush();
-    safeSend(win, 'download-error', `[AUDIO] Failed to start yt-dlp: ${err.message}`);
-  });
-  ytProcess.stdout.on('data', (data) => {
-    const text = data.toString();
-    throttledProgress.push(text);
-    output.push(text);
-  });
-  ytProcess.stderr.on('data', (data) => throttledProgress.push(data.toString()));
-  ytProcess.on('close', (code, signal) => {
-    if (settled) return;
-    settled = true;
-    throttledProgress.flush();
-    if (code === 0) {
-      const finished = output.end();
-      finalPath = resolveFinalDownloadPath(finished.filePath, audioDir, downloadStartedAt);
-      safeSend(win, 'download-complete', { type: 'audio', url, status: 'Success', filePath: finalPath, alreadyExisted: finished.existed });
-      if (ctx.settings.autoOpenFolder && finalPath) {
-        ctx.openFolderOrRevealItem(finalPath);
-      }
-    }
-    else reportAbnormalDownloadExit(win, ytProcess, code, signal, '[AUDIO]', `[AUDIO] Download failed with code ${code}`);
-  });
+  safeSend(win, 'download-status', `[AUDIO] Starting extraction to ${(ctx.settings.audioFormat || 'mp3').toUpperCase()} format for ${url}...`);
+  runDownload(win, { args, dir, label: '[AUDIO]', type: 'audio', url });
 });
 
+/**
+ * The language choices to try, in order, until one of them saves something.
+ *
+ * YouTube also translates every track into 100+ languages by machine ("en-ja" is English made from
+ * Japanese). Asking for those saves a few files and then gets the user rate-limited, so they are left
+ * out: a language means its own track and its regions ("en-US"), and "all" means every uploaded track.
+ */
+function subtitleAttempts(lang) {
+  if (lang === 'all') {
+    return [
+      ['--write-subs', '--sub-langs', 'all,-live_chat'],
+      ['--write-auto-subs', '--sub-langs', '.*-orig'] // nothing uploaded: the automatic captions as spoken
+    ];
+  }
+  // yt-dlp ignores upper and lower case, but that is all that tells the region "en-JA" from "Japanese, translated"
+  const regions = `(?-i:${lang}-(?:[A-Z]{2}|[0-9]{3}))`;
+  const languages = lang === 'zh' ? `zh,zh-Hans,zh-Hant,${regions}` : `${lang},${regions}`;
+  return [
+    ['--write-subs', '--write-auto-subs', '--sub-langs', languages],
+    ['--write-auto-subs', '--sub-langs', `${lang}-orig`]
+  ];
+}
+
 ipcMain.on('download-subtitles', async (event, payload) => {
-  const { url, lang } = payload || {};
+  const { url, lang, format } = payload || {};
   const win = BrowserWindow.fromWebContents(event.sender);
   if (ctx.isYtDlpSwitchInProgress(win, 'download-error')) return;
   if (!url || typeof url !== 'string' || !url.trim()) {
@@ -342,90 +366,86 @@ ipcMain.on('download-subtitles', async (event, payload) => {
     return;
   }
   const cancelToken = downloadCancelToken;
+  const subsDir = prepareDownloadFolder(win, '[SUBS]', 'yt-subs');
+  if (!subsDir) return;
 
-  const baseDir = ctx.settings.downloadDir || app.getPath('downloads');
-  const subsDir = path.join(baseDir, 'yt-subs');
-  
-  if (!fs.existsSync(subsDir)) fs.mkdirSync(subsDir, { recursive: true });
+  const subLang = /^[a-z]{2,3}$/i.test(lang || '') ? lang : 'en';
+  // Premiere Pro and DaVinci Resolve import SRT, not VTT
+  const subFormat = format === 'vtt' ? 'vtt' : 'srt';
+  const attempts = subtitleAttempts(subLang);
 
-  const outPath = path.join(subsDir, '%(title)s.%(ext)s');
-  
-  const subLang = lang || 'en';
-  
-  const args = [
-    '--write-subs',
-    '--write-auto-subs',
-  ];
+  const tryNext = async (index) => {
+    const finalArgs = await ctx.appendYtDlpCookieArgs([
+      ...runtimeArgs(),
+      ...attempts[index],
+      '--sub-format', subFormat === 'vtt' ? 'vtt/best' : 'srt/vtt/best',
+      '--convert-subs', subFormat,
+      '--skip-download',
+      '--ignore-no-formats-error', // the captions are all that is needed
+      '--no-playlist',
+      '-o', titleTemplate(subsDir),
+      '--no-mtime',
+      '--compat-options', 'no-live-chat',
+      '--no-abort-on-error',
+      '--', url
+    ]);
+    if (cancelToken !== downloadCancelToken || ctx.ytDlpChannelSwitchInProgress) return;
 
-  if (subLang === 'all') {
-    args.push('--all-subs');
-  } else {
-    // Strictly scope subtitles to requested language to avoid 100+ auto-translated sub requests (en-de, etc.) that cause HTTP 429
-    args.push('--sub-langs', `${subLang},${subLang}-orig,${subLang}-${subLang},^${subLang}(?:-[A-Za-z]{2})?$`);
-  }
+    const downloadStartedAt = Date.now();
+    const ytProcess = spawn(ctx.getYtDlpPath(), finalArgs, ctx.getYtDlpSpawnOptions());
+    ctx.registerYtDlpProcess(ytProcess);
+    const throttledProgress = ctx.createThrottledProgressSender(win, 'download-progress', 50);
+    const output = createOutputTracker();
+    const errors = createErrorCollector();
+    let finalPath = '';
+    let settled = false;
 
-  args.push(
-    '--skip-download',
-    '-o', outPath,
-    '--no-mtime',
-    '--compat-options', 'no-live-chat',
-    '--no-abort-on-error'
-  );
-
-  if (fs.existsSync(ctx.localFfmpeg)) {
-    args.push('--ffmpeg-location', ctx.localBinDir);
-  }
-
-  args.push('--', url);
-  const finalArgs = await ctx.appendYtDlpCookieArgs(args);
-  if (cancelToken !== downloadCancelToken || ctx.ytDlpChannelSwitchInProgress) return;
-
-  safeSend(win, 'download-status', `[SUBS] Starting download for ${url}...`);
-  
-  const ytDlpPath = ctx.getYtDlpPath();
-  const downloadStartedAt = Date.now();
-  const ytProcess = spawn(ytDlpPath, finalArgs, { windowsHide: true });
-  ctx.registerYtDlpProcess(ytProcess);
-  const throttledProgress = ctx.createThrottledProgressSender(win, 'download-progress', 50);
-  const output = createOutputTracker();
-  let finalPath = '';
-  let settled = false;
-
-  ytProcess.on('error', (err) => {
-    if (settled) return;
-    settled = true;
-    throttledProgress.flush();
-    safeSend(win, 'download-error', `[SUBS] Failed to start yt-dlp: ${err.message}`);
-  });
-  ytProcess.stdout.on('data', (data) => {
-    const text = data.toString();
-    throttledProgress.push(text);
-    output.push(text);
-  });
-  ytProcess.stderr.on('data', (data) => throttledProgress.push(data.toString()));
-  ytProcess.on('close', (code, signal) => {
-    if (settled) return;
-    settled = true;
-    throttledProgress.flush();
-    if (ctx.wasProcessStopped(ytProcess)) {
-      reportAbnormalDownloadExit(win, ytProcess, code, signal, '[SUBS]', '');
-      return;
-    }
-    const finished = output.end();
-    finalPath = resolveFinalDownloadPath(finished.filePath, subsDir, downloadStartedAt);
-    const hasSubtitleFile = !!(finalPath && fs.existsSync(finalPath));
-    if (code === 0 || hasSubtitleFile) {
-      if (!hasSubtitleFile) {
-        safeSend(win, 'download-error', `[SUBS] No subtitles were found for the selected language (${subLang}).`);
-      } else {
-        safeSend(win, 'download-complete', { type: 'subtitles', url, status: 'Success', filePath: finalPath, alreadyExisted: finished.existed });
-        if (ctx.settings.autoOpenFolder && finalPath) {
-          ctx.openFolderOrRevealItem(finalPath);
+    ytProcess.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      throttledProgress.flush();
+      safeSend(win, 'download-error', `[SUBS] Failed to start yt-dlp: ${err.message}`);
+    });
+    ytProcess.stdout.on('data', (data) => {
+      const text = data.toString();
+      throttledProgress.push(text);
+      output.push(text);
+    });
+    ytProcess.stderr.on('data', (data) => {
+      const text = data.toString();
+      throttledProgress.push(text);
+      errors.push(text);
+    });
+    ytProcess.on('close', (code, signal) => {
+      if (settled) return;
+      settled = true;
+      throttledProgress.flush();
+      if (ctx.wasProcessStopped(ytProcess)) {
+        reportAbnormalDownloadExit(win, ytProcess, code, signal, '[SUBS]', '');
+        return;
+      }
+      const finished = output.end();
+      const reason = describeYtDlpError(errors.end());
+      finalPath = resolveFinalDownloadPath(finished.filePath, subsDir, downloadStartedAt);
+      const hasSubtitleFile = !!(finalPath && fs.existsSync(finalPath));
+      if (code === 0 || hasSubtitleFile) {
+        if (hasSubtitleFile) {
+          safeSend(win, 'download-complete', { type: 'subtitles', url, status: 'Success', filePath: finalPath, alreadyExisted: finished.existed });
+          if (ctx.settings.autoOpenFolder) ctx.openFolderOrRevealItem(finalPath);
+        } else if (index + 1 < attempts.length) {
+          tryNext(index + 1).catch((err) => safeSend(win, 'download-error', `[SUBS] ${err.message}`));
+        } else {
+          safeSend(win, 'download-error', subLang === 'all'
+            ? '[SUBS] This video has no subtitles.'
+            : `[SUBS] No subtitles were found for the selected language (${subLang}). Pick another one, or press "Download All Languages".`);
         }
       }
-    }
-    else reportAbnormalDownloadExit(win, ytProcess, code, signal, '[SUBS]', `[SUBS] Download failed with code ${code}`);
-  });
+      else reportAbnormalDownloadExit(win, ytProcess, code, signal, '[SUBS]', `[SUBS] ${reason || `Download failed with code ${code}.`}`);
+    });
+  };
+
+  safeSend(win, 'download-status', `[SUBS] Starting download for ${url}...`);
+  await tryNext(0);
 });
 
 // Every post of an account has the same title ("Video by <user>"). Without the id a second download
@@ -441,128 +461,41 @@ ipcMain.on('download-instagram', async (event, payload) => {
     return;
   }
   const cancelToken = downloadCancelToken;
+  const isAudio = format === 'audio';
+  const label = isAudio ? 'AUDIO' : 'VIDEO';
 
   url = ctx.normalizeInstagramUrl(url);
   await ctx.syncYtDlpChannel(win, { ensureLocal: true });
   if (cancelToken !== downloadCancelToken || ctx.ytDlpChannelSwitchInProgress) return;
 
-  const baseDir = ctx.settings.downloadDir || app.getPath('downloads');
-  const runtimePrefix = typeof ctx.getYtDlpRuntimePrefixArgs === 'function' ? ctx.getYtDlpRuntimePrefixArgs() : [];
-  const hasFfmpegLoc = runtimePrefix.includes('--ffmpeg-location');
-  
-  let outPath = '';
-  let args = [];
-  let subFolder = '';
-  
-  if (format === 'audio') {
-    subFolder = 'ig-audios';
-    const audioDir = path.join(baseDir, subFolder);
-    if (!fs.existsSync(audioDir)) fs.mkdirSync(audioDir, { recursive: true });
-    outPath = path.join(audioDir, INSTAGRAM_FILE_NAME);
-    
-    const audioFormat = ctx.settings.audioFormat || 'mp3';
-    args = [
-      ...runtimePrefix,
-      '-f', 'bestaudio',
-      '-x',
-      '--audio-format', audioFormat,
-      '--concurrent-fragments', '8',
-    ];
-    if (audioFormat === 'mp3') {
-      args.push('--audio-quality', '0');
-    }
-  } else {
-    subFolder = 'ig-videos';
-    const videoDir = path.join(baseDir, subFolder);
-    if (!fs.existsSync(videoDir)) fs.mkdirSync(videoDir, { recursive: true });
-    outPath = path.join(videoDir, INSTAGRAM_FILE_NAME);
-    
-    const videoFormat = ctx.settings.videoFormat || 'mp4';
-    let formatStr = '';
-    let mergeFormat = '';
+  const dir = prepareDownloadFolder(win, `[INSTAGRAM ${label}]`, isAudio ? 'ig-audios' : 'ig-videos');
+  if (!dir) return;
 
-    if (videoFormat === 'webm') {
-      formatStr = `bestvideo[ext=webm]+bestaudio[ext=webm]/best[ext=webm]/best`;
-      mergeFormat = 'webm';
-    } else if (videoFormat === 'mkv') {
-      formatStr = `bestvideo+bestaudio/best`;
-      mergeFormat = 'mkv';
-    } else {
-      // mp4
-      formatStr = `bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best`;
-      mergeFormat = 'mp4';
-    }
-    
-    args = [
-      ...runtimePrefix,
-      '-f', formatStr,
-      '--merge-output-format', mergeFormat,
-      '--concurrent-fragments', '8',
-    ];
-  }
-  
-  args.push(
-    '-o', outPath,
-    '--no-mtime'
-  );
-  
-  if (!hasFfmpegLoc && fs.existsSync(ctx.localFfmpeg)) {
-    args.push('--ffmpeg-location', ctx.localBinDir);
-  }
-  
-  args.push('--', url);
-  const finalArgs = await ctx.appendYtDlpCookieArgs(args);
+  const container = ctx.settings.videoFormat || 'mp4';
+  const videoFormats = {
+    webm: 'bestvideo[ext=webm]+bestaudio[ext=webm]/best[ext=webm]/best',
+    mkv: 'bestvideo+bestaudio/best',
+    mp4: 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best'
+  };
+  const finalArgs = await ctx.appendYtDlpCookieArgs([
+    ...runtimeArgs(),
+    ...(isAudio ? audioFormatArgs() : ['-f', videoFormats[container] || videoFormats.mp4, '--merge-output-format', container]),
+    '--concurrent-fragments', '8',
+    '-o', outputTemplate(dir, INSTAGRAM_FILE_NAME),
+    '--no-mtime',
+    '--', url
+  ]);
   if (cancelToken !== downloadCancelToken || ctx.ytDlpChannelSwitchInProgress) return;
-  
-  const label = format === 'audio' ? 'AUDIO' : 'VIDEO';
-  safeSend(win, 'download-status', `[INSTAGRAM ${label}] Starting download in ${format === 'audio' ? (ctx.settings.audioFormat || 'mp3').toUpperCase() : (ctx.settings.videoFormat || 'mp4').toUpperCase()} format for ${url}...`);
-  
-  const ytDlpPath = ctx.getYtDlpPath();
-  const downloadStartedAt = Date.now();
-  const ytProcess = spawn(ytDlpPath, finalArgs, { windowsHide: true });
-  ctx.registerYtDlpProcess(ytProcess);
-  const throttledProgress = ctx.createThrottledProgressSender(win, 'download-progress', 50);
-  const output = createOutputTracker();
-  let finalPath = '';
-  let stderrOutput = '';
-  let settled = false;
 
-  ytProcess.on('error', (err) => {
-    if (settled) return;
-    settled = true;
-    throttledProgress.flush();
-    safeSend(win, 'download-error', `[INSTAGRAM ${label}] Failed to start yt-dlp: ${err.message}`);
-  });
-  
-  ytProcess.stdout.on('data', (data) => {
-    const text = data.toString();
-    throttledProgress.push(text);
-    output.push(text);
-  });
-  ytProcess.stderr.on('data', (data) => {
-    const text = data.toString();
-    stderrOutput = (stderrOutput + text).slice(-8192);
-    throttledProgress.push(text);
-  });
-  ytProcess.on('close', (code, signal) => {
-    if (settled) return;
-    settled = true;
-    throttledProgress.flush();
-    if (code === 0) {
-      const type = format === 'audio' ? 'ig-audio' : 'ig-video';
-      const finished = output.end();
-      finalPath = resolveFinalDownloadPath(finished.filePath, path.join(baseDir, subFolder), downloadStartedAt);
-      safeSend(win, 'download-complete', { type, url, status: 'Success', filePath: finalPath, alreadyExisted: finished.existed });
-      if (ctx.settings.autoOpenFolder && finalPath) {
-        ctx.openFolderOrRevealItem(finalPath);
-      }
-    }
-    else if (code === null || ctx.wasProcessStopped(ytProcess)) {
-      reportAbnormalDownloadExit(win, ytProcess, code, signal, `[INSTAGRAM ${label}]`, '');
-    }
-    else {
-      safeSend(win, 'download-error', ctx.formatInstagramDownloadError(code, stderrOutput, label));
-    }
+  const formatName = (isAudio ? (ctx.settings.audioFormat || 'mp3') : container).toUpperCase();
+  safeSend(win, 'download-status', `[INSTAGRAM ${label}] Starting download in ${formatName} format for ${url}...`);
+  runDownload(win, {
+    args: finalArgs,
+    dir,
+    label: `[INSTAGRAM ${label}]`,
+    type: isAudio ? 'ig-audio' : 'ig-video',
+    url,
+    describeFailure: (code, errors) => ctx.formatInstagramDownloadError(code, errors.join('\n'), label)
   });
 });
 
@@ -575,6 +508,11 @@ ctx.isTemporaryDownloadPath = isTemporaryDownloadPath;
 ctx.findNewestCompletedFile = findNewestCompletedFile;
 ctx.resolveFinalDownloadPath = resolveFinalDownloadPath;
 ctx.buildVideoDownloadArgs = buildVideoDownloadArgs;
+ctx.prepareDownloadFolder = prepareDownloadFolder;
+ctx.outputTemplate = outputTemplate;
+ctx.videoFormatArgs = videoFormatArgs;
+ctx.audioFormatArgs = audioFormatArgs;
+ctx.ytDlpRuntimeArgs = runtimeArgs;
 ctx.safeSend = safeSend;
 ctx.reportAbnormalDownloadExit = reportAbnormalDownloadExit;
-module.exports = { isTemporaryDownloadPath, findNewestCompletedFile, resolveFinalDownloadPath, buildVideoDownloadArgs, safeSend, reportAbnormalDownloadExit };
+module.exports = { isTemporaryDownloadPath, findNewestCompletedFile, resolveFinalDownloadPath, buildVideoDownloadArgs, subtitleAttempts, safeSend, reportAbnormalDownloadExit };

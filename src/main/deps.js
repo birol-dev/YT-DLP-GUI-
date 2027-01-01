@@ -69,32 +69,66 @@ async function checkDependencies() {
   };
 }
 
-function getFfmpegDownloadUrl(version = '6.1') {
-  const is64 = process.arch === 'x64' || process.arch === 'arm64';
-  const cleanVersion = String(version || '6.1').replace(/^v/, '');
-  const base = `https://github.com/ffbinaries/ffbinaries-prebuilt/releases/download/v${cleanVersion}`;
+// Where FFmpeg comes from. gyan.dev has current builds, but only for Windows. macOS and Linux get
+// ffbinaries, which stopped at 6.1 (2023). `version` is used when GitHub does not say what the newest one is.
+function ffmpegSource() {
   if (process.platform === 'win32') {
-    return is64
-      ? `${base}/ffmpeg-${cleanVersion}-win-64.zip`
-      : `${base}/ffmpeg-${cleanVersion}-win-32.zip`;
-  } else if (process.platform === 'darwin') {
-    return `${base}/ffmpeg-${cleanVersion}-macos-64.zip`;
-  } else {
-    return is64
-      ? `${base}/ffmpeg-${cleanVersion}-linux-64.zip`
-      : `${base}/ffmpeg-${cleanVersion}-linux-32.zip`;
+    return { repo: 'GyanD/codexffmpeg', version: '9.1', tag: (v) => v, file: (v) => `ffmpeg-${v}-essentials_build.zip` };
   }
+  const system = process.platform === 'darwin' ? 'macos-64' : ({ x64: 'linux-64', arm64: 'linux-arm-64' }[process.arch] || 'linux-32');
+  return { repo: 'ffbinaries/ffbinaries-prebuilt', version: '6.1', tag: (v) => `v${v}`, file: (v) => `ffmpeg-${v}-${system}.zip` };
+}
+
+function getFfmpegDownloadUrl(version = ffmpegSource().version) {
+  const { repo, tag, file } = ffmpegSource();
+  const clean = String(version).replace(/^v/, '');
+  return `https://github.com/${repo}/releases/download/${tag(clean)}/${file(clean)}`;
+}
+
+// From 8.1.2 on, gyan.dev's builds only encode on NVIDIA cards with driver 610 or newer. GTX 900 and GTX 10
+// cards never get that driver (NVIDIA stopped at 580 for them), so they stay on the last version they can use.
+const NVIDIA_DRIVER_FOR_NEW_FFMPEG = 610;
+const FFMPEG_FOR_OLDER_NVIDIA_DRIVERS = '8.1.1';
+
+/** The NVIDIA driver, for example 580.97, or 0 without an NVIDIA card. */
+function readNvidiaDriverVersion() {
+  return new Promise((resolve) => {
+    execFile('nvidia-smi', ['--query-gpu=driver_version', '--format=csv,noheader'], { windowsHide: true, timeout: 5000 }, (error, stdout) => {
+      resolve(error ? 0 : parseFloat(stdout) || 0);
+    });
+  });
+}
+
+/**
+ * The FFmpeg version this computer should have.
+ * @param {string} installed the version it has now, '' for none
+ * @returns {Promise<{ version: string, newest: string, checked: boolean }>} `version` is older than `newest`
+ *   when the graphics card needs it; `checked` is false when GitHub did not answer
+ */
+async function findFfmpegVersion(installed = '') {
+  const source = ffmpegSource();
+  const release = await ctx.fetchLatestRelease(source.repo);
+  const tag = String((release && release.tag_name) || '').replace(/^v/, '');
+  // Development builds are published next to the versions, named by date
+  const usable = isComparableVersion(tag) && (release.assets || []).some(({ name }) => name === source.file(tag));
+  const newest = usable ? tag : source.version;
+  let version = newest;
+
+  const isBehind = !installed || compareVersions(installed, newest) < 0;
+  if (process.platform === 'win32' && isBehind) {
+    const driver = await ctx.readNvidiaDriverVersion();
+    if (driver > 0 && driver < NVIDIA_DRIVER_FOR_NEW_FFMPEG) version = FFMPEG_FOR_OLDER_NVIDIA_DRIVERS;
+  }
+  return { version, newest, checked: !!release };
 }
 
 function getDependencyUrls() {
   const urls = {
     ytDlp: '',
-    ffmpeg: '',
     fpcalc: ''
   };
 
   urls.ytDlp = ctx.getYtDlpDownloadUrl(ctx.settings.ytDlpChannel);
-  urls.ffmpeg = getFfmpegDownloadUrl('6.1');
 
   if (process.platform === 'win32') {
     urls.fpcalc = 'https://github.com/acoustid/chromaprint/releases/download/v1.6.0/chromaprint-fpcalc-1.6.0-windows-x86_64.zip';
@@ -227,7 +261,9 @@ function execFilePromise(command, args, opts) {
   });
 }
 
-async function extractZip(archivePath, destDir) {
+// `only` is a pattern like "*ffmpeg.exe" that saves unpacking the rest. Where it is not supported, everything
+// is unpacked.
+async function extractZip(archivePath, destDir, only = '') {
   // Started from PowerShell 7, the app inherits a PSModulePath whose Expand-Archive does not run in
   // Windows PowerShell. Without the variable powershell.exe finds its own modules.
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== 'psmodulepath'));
@@ -238,8 +274,10 @@ async function extractZip(archivePath, destDir) {
 
   if (process.platform === 'win32') {
     // Windows 10/11 includes bsdtar (tar.exe) which extracts .zip ~15-30x faster than PowerShell Expand-Archive.
+    // By its full path, because the tar.exe that Git for Windows can put on PATH does not read zips.
+    const windowsTar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
     try {
-      await execFilePromise('tar.exe', ['-xf', archivePath, '-C', destDir], { windowsHide: true, env });
+      await execFilePromise(windowsTar, ['-xf', archivePath, '-C', destDir, ...(only ? [only] : [])], { windowsHide: true, env });
       return;
     } catch {
       // Fall back to PowerShell Expand-Archive if tar.exe is unavailable or fails on an archive.
@@ -260,10 +298,12 @@ async function installFfmpegArchive(zipPath) {
   const unpackDir = path.join(ctx.localBinDir, `ffmpeg_unpack_${Date.now()}`);
   try {
     fs.mkdirSync(unpackDir, { recursive: true });
-    await extractZip(zipPath, unpackDir);
-    const unpacked = path.join(unpackDir, path.basename(ctx.localFfmpeg));
-    if (!fs.existsSync(unpacked)) throw new Error('The FFmpeg archive does not contain FFmpeg.');
-    await ctx.replaceLocalBinary(unpacked, ctx.localFfmpeg, { minSizeBytes: 1000000, killHolders: false });
+    const program = path.basename(ctx.localFfmpeg);
+    await extractZip(zipPath, unpackDir, `*${program}`);
+    // At the top of the archive, or in a folder like ffmpeg-9.1-essentials_build/bin
+    const unpacked = fs.readdirSync(unpackDir, { recursive: true }).find((file) => path.basename(file) === program);
+    if (!unpacked) throw new Error('The FFmpeg archive does not contain FFmpeg.');
+    await ctx.replaceLocalBinary(path.join(unpackDir, unpacked), ctx.localFfmpeg, { minSizeBytes: 1000000, killHolders: false });
     invalidateFfmpegVersionCache();
     if (typeof ctx.invalidateCompressCapabilities === 'function') ctx.invalidateCompressCapabilities();
   } finally {
@@ -343,7 +383,8 @@ async function setupDependencies(win) {
       setupTasks.push((async () => {
         notify({ type: 'download-start', item: 'ffmpeg' });
         const zipPath = path.join(ctx.localBinDir, 'ffmpeg.zip');
-        await downloadFile(urls.ffmpeg, zipPath, win, 'ffmpeg');
+        const { version } = await findFfmpegVersion();
+        await downloadFile(getFfmpegDownloadUrl(version), zipPath, win, 'ffmpeg');
 
         notify({ type: 'extracting', item: 'ffmpeg' });
         await installFfmpegArchive(zipPath);
@@ -439,7 +480,13 @@ async function setupDependencies(win) {
       })());
     }
 
-    await Promise.all(setupTasks);
+    // Wait for all of them, also when one fails: trying again must not start a second copy of a download
+    // that is still running.
+    const failures = (await Promise.allSettled(setupTasks)).filter((result) => result.status === 'rejected');
+    if (failures.length > 0) {
+      const reasons = failures.map(({ reason }) => (reason && reason.message) || 'Unknown error');
+      throw new Error([...new Set(reasons)].join('\n')); // offline, all of them fail for the same reason
+    }
 
     notify({ type: 'all-ready' });
     ctx.saveSettingsInternal({ firstRunComplete: true });
@@ -454,7 +501,8 @@ async function setupDependencies(win) {
   }
 }
 
-function fetchLatestReleaseTag(repo) {
+/** The newest release of a GitHub repository, or null when GitHub does not answer. */
+function fetchLatestRelease(repo) {
   return new Promise((resolve) => {
     const options = {
       headers: {
@@ -488,7 +536,7 @@ function fetchLatestReleaseTag(repo) {
         res.on('end', () => {
           try {
             const data = JSON.parse(body);
-            resolve(data.tag_name || null);
+            resolve(data.tag_name ? data : null);
           } catch { resolve(null); }
         });
       });
@@ -497,6 +545,11 @@ function fetchLatestReleaseTag(repo) {
     };
     fetchUrl(`https://api.github.com/repos/${repo}/releases/latest`);
   });
+}
+
+async function fetchLatestReleaseTag(repo) {
+  const release = await ctx.fetchLatestRelease(repo);
+  return release ? release.tag_name : null;
 }
 
 let ffmpegVersionCache = null; // { key, info: Promise }
@@ -579,8 +632,7 @@ async function updateFfmpeg(win, { onProgress, silent = false, targetVersion = n
   }
 
   activeFfmpegUpdatePromise = (async () => {
-    const latestTag = targetVersion || (await fetchLatestReleaseTag('ffbinaries/ffbinaries-prebuilt')) || 'v6.1';
-    const cleanVersion = String(latestTag).replace(/^v/, '');
+    const cleanVersion = String(targetVersion || (await findFfmpegVersion()).version).replace(/^v/, '');
     const downloadUrl = getFfmpegDownloadUrl(cleanVersion);
 
     if (!fs.existsSync(ctx.localBinDir)) {
@@ -641,6 +693,8 @@ function parseVersionParts(v) {
   // Accept "v6.1.1" and git-tag style "n7.1"; nightly builds such as "N-118193-g..."
   // have no release number and stay unparseable ([]).
   const clean = String(v).trim().replace(/^[nv]/i, '');
+  // Development builds are often named by date ("2026-12-28-git-d65878e7c9"), which is not version 2026
+  if (/^\d{4}-\d{2}-\d{2}/.test(clean)) return [];
   const match = clean.match(/^(\d+(?:\.\d+)*)/);
   if (!match) return [];
   return match[1].split('.').map(n => parseInt(n, 10));
@@ -657,6 +711,11 @@ function compareVersions(v1, v2) {
     if (num1 < num2) return -1;
   }
   return 0;
+}
+
+// "9.1-essentials_build-www.gyan.dev" is just 9.1 to the user. Development builds keep their full name.
+function shortVersion(v) {
+  return isComparableVersion(v) ? String(v).split('-')[0] : String(v || '');
 }
 
 // True when the version string carries a release number we can compare against.
@@ -732,7 +791,7 @@ async function checkFfmpegUpdate(win, { force = false, silent = false } = {}) {
           previousVersion,
           version: reverted.version || sysVersion,
           local: false,
-          message: `Restored newer system FFmpeg (${reverted.version || sysVersion}) over older local build (${previousVersion}).`
+          message: `Restored newer system FFmpeg (${shortVersion(reverted.version || sysVersion)}) over older local build (${shortVersion(previousVersion)}).`
         };
         if (!silent && win && !win.isDestroyed()) {
           win.webContents.send('dependency-update-status', {
@@ -751,14 +810,22 @@ async function checkFfmpegUpdate(win, { force = false, silent = false } = {}) {
     }
   }
 
-  // Determine latest remote target version
-  let targetVersion = '6.1';
-  try {
-    const latestTag = await fetchLatestReleaseTag('ffbinaries/ffbinaries-prebuilt');
-    if (latestTag) {
-      targetVersion = latestTag.replace(/^v/, '');
-    }
-  } catch {}
+  const { version: targetVersion, newest, checked } = await findFfmpegVersion(current.version);
+
+  // No answer from GitHub says nothing about the installed version, so do not call it up to date. Someone who
+  // asks for the update still gets the version we know of.
+  const isBehind = compareVersions(current.version, targetVersion) < 0;
+  const isNewerAnyway = compareVersions(current.version, targetVersion) > 0;
+  if (!checked && current.available && isComparableVersion(current.version) && !isNewerAnyway && !(force && isBehind)) {
+    return {
+      item: 'ffmpeg',
+      status: 'unchecked',
+      previousVersion,
+      version: current.version,
+      local: current.local,
+      message: `FFmpeg ${shortVersion(current.version)} is installed. GitHub did not answer, so newer versions could not be looked up.`
+    };
+  }
 
   // If FFmpeg is already installed and available:
   if (current.available) {
@@ -796,8 +863,10 @@ async function checkFfmpegUpdate(win, { force = false, silent = false } = {}) {
         version: current.version,
         local: current.local,
         message: isNewer
-          ? `Installed FFmpeg (${current.version}) is newer than latest available package (${targetVersion}). Keeping current build.`
-          : `FFmpeg is up to date (${current.version}).`
+          ? `Installed FFmpeg (${shortVersion(current.version)}) is newer than latest available package (${targetVersion}). Keeping current build.`
+          : (targetVersion === newest
+            ? `FFmpeg is up to date (${shortVersion(current.version)}).`
+            : `FFmpeg ${targetVersion} is the newest version that can use your graphics card. Version ${newest} needs NVIDIA driver ${NVIDIA_DRIVER_FOR_NEW_FFMPEG}.`)
       };
       if (!silent && win && !win.isDestroyed() && force) {
         win.webContents.send('dependency-update-status', {
@@ -823,8 +892,8 @@ async function checkFfmpegUpdate(win, { force = false, silent = false } = {}) {
       version: updated.version || targetVersion,
       local: true,
       message: previousVersion
-        ? `FFmpeg updated from ${previousVersion} to ${updated.version || targetVersion}`
-        : `FFmpeg installed (${updated.version || targetVersion})`
+        ? `FFmpeg updated from ${shortVersion(previousVersion)} to ${shortVersion(updated.version || targetVersion)}`
+        : `FFmpeg installed (${shortVersion(updated.version || targetVersion)})`
     };
     if (!silent && win && !win.isDestroyed() && force) {
       win.webContents.send('dependency-update-status', {
@@ -860,6 +929,26 @@ async function checkFfmpegUpdate(win, { force = false, silent = false } = {}) {
   }
 }
 
+// What the user reads after an update check. A component that could not be checked is never covered by
+// "up to date".
+function summarizeUpdateResults(results) {
+  const withStatus = (...statuses) => results.filter((r) => r && statuses.includes(r.status));
+  const updated = withStatus('updated');
+  const failed = withStatus('error');
+  const unchecked = withStatus('postponed', 'unchecked');
+  const news = [...updated, ...failed, ...unchecked].map((r) => String(r.message || '').replace(/\.?$/, '.'));
+
+  let message;
+  if (news.length > 0) {
+    message = news.join(' ');
+  } else {
+    const names = { 'yt-dlp': 'yt-dlp', ffmpeg: 'FFmpeg' };
+    const versions = results.filter(Boolean).map((r) => `${names[r.item] || r.item} ${shortVersion(r.version)}`.trim());
+    message = `Everything is up to date (${versions.join(' • ')}).`;
+  }
+  return { message, updatedCount: updated.length, hasError: failed.length > 0, incomplete: unchecked.length > 0 };
+}
+
 let activeUpdateCheckPromise = null;
 
 async function checkAndUpdateAllDependencies(win, { silent = false, force = false } = {}) {
@@ -875,7 +964,7 @@ async function checkAndUpdateAllDependencies(win, { silent = false, force = fals
       });
     }
 
-    const [ytDlpResult, ffmpegResult] = await Promise.all([
+    const [ytDlpResult, ffmpegResult, appResult] = await Promise.all([
       (async () => {
         let res = null;
         try {
@@ -926,27 +1015,22 @@ async function checkAndUpdateAllDependencies(win, { silent = false, force = fals
           });
         }
         return res;
-      })()
+      })(),
+      typeof ctx.checkAppUpdate === 'function' ? ctx.checkAppUpdate().catch(() => null) : null
     ]);
 
+    const outcome = summarizeUpdateResults([ytDlpResult, ffmpegResult]);
     const nowIso = new Date().toISOString();
-    ctx.saveSettingsInternal({ lastUpdateCheck: nowIso });
-
-    const updatedCount = (ytDlpResult?.status === 'updated' ? 1 : 0) + (ffmpegResult?.status === 'updated' ? 1 : 0);
-    const hasError = ytDlpResult?.status === 'error' || ffmpegResult?.status === 'error';
+    const finished = !outcome.hasError && !outcome.incomplete;
+    if (finished) ctx.saveSettingsInternal({ lastUpdateCheck: nowIso });
 
     const summary = {
       phase: 'completed',
-      timestamp: nowIso,
-      updatedCount,
-      hasError,
+      timestamp: finished ? nowIso : ctx.settings.lastUpdateCheck,
+      ...outcome,
       ytDlp: ytDlpResult,
       ffmpeg: ffmpegResult,
-      message: updatedCount > 0
-        ? `Updates installed: ${[ytDlpResult?.status === 'updated' ? ytDlpResult.message : null, ffmpegResult?.status === 'updated' ? ffmpegResult.message : null].filter(Boolean).join(' • ')}`
-        : (hasError
-            ? `Update check completed with warnings.`
-            : `All components up to date (${ytDlpResult?.version || 'yt-dlp'} • ${ffmpegResult?.version || 'FFmpeg'}).`)
+      app: appResult
     };
 
     if (win && !win.isDestroyed()) {
@@ -972,6 +1056,10 @@ if (ipcMain) {
     return await checkFfmpegUpdate(win, { force: true, silent: false });
   });
 
+  ipcMain.on('retry-setup', (event) => {
+    setupDependencies(BrowserWindow.fromWebContents(event.sender));
+  });
+
   ipcMain.handle('check-all-updates', async (event, options = {}) => {
     const win = BrowserWindow ? BrowserWindow.fromWebContents(event.sender) : null;
     return await checkAndUpdateAllDependencies(win, { force: !!options?.force, silent: false });
@@ -982,7 +1070,10 @@ ctx.isCommandInPath = isCommandInPath;
 ctx.checkDependencies = checkDependencies;
 ctx.getDependencyUrls = getDependencyUrls;
 ctx.getFfmpegDownloadUrl = getFfmpegDownloadUrl;
+ctx.fetchLatestRelease = fetchLatestRelease;
 ctx.fetchLatestReleaseTag = fetchLatestReleaseTag;
+ctx.readNvidiaDriverVersion = readNvidiaDriverVersion;
+ctx.findFfmpegVersion = findFfmpegVersion;
 ctx.getFfmpegVersionInfo = getFfmpegVersionInfo;
 ctx.invalidateFfmpegVersionCache = invalidateFfmpegVersionCache;
 ctx.downloadFile = downloadFile;
@@ -993,6 +1084,7 @@ ctx.setupDependencies = setupDependencies;
 ctx.updateFfmpeg = updateFfmpeg;
 ctx.checkFfmpegUpdate = checkFfmpegUpdate;
 ctx.checkAndUpdateAllDependencies = checkAndUpdateAllDependencies;
+ctx.summarizeUpdateResults = summarizeUpdateResults;
 ctx.parseVersionParts = parseVersionParts;
 ctx.compareVersions = compareVersions;
 ctx.isComparableVersion = isComparableVersion;
@@ -1003,7 +1095,10 @@ module.exports = {
   checkDependencies,
   getDependencyUrls,
   getFfmpegDownloadUrl,
+  fetchLatestRelease,
   fetchLatestReleaseTag,
+  readNvidiaDriverVersion,
+  findFfmpegVersion,
   getFfmpegVersionInfo,
   downloadFile,
   extractZip,
@@ -1013,6 +1108,7 @@ module.exports = {
   updateFfmpeg,
   checkFfmpegUpdate,
   checkAndUpdateAllDependencies,
+  summarizeUpdateResults,
   parseVersionParts,
   compareVersions,
   isComparableVersion,

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, protocol, shell } = require('electron');
+const { app, BrowserWindow, protocol, screen, shell } = require('electron');
 const path = require('path');
 const ctx = require('./src/main/ctx');
 
@@ -9,6 +9,7 @@ require('./src/main/paths');
 require('./src/main/settings');
 require('./src/main/ytdlp');
 require('./src/main/deps');
+require('./src/main/app-update');
 require('./src/main/folders');
 require('./src/main/dialogs');
 require('./src/main/downloads');
@@ -22,9 +23,11 @@ require('./src/main/browser-view');
 require('./src/main/onboarding');
 
 function createWindow() {
+  // Tall enough to show the whole download form, but never larger than the screen
+  const { width, height } = screen.getPrimaryDisplay().workAreaSize;
   const win = new BrowserWindow({
-    width: 950,
-    height: 700,
+    width: Math.min(1060, width),
+    height: Math.min(800, height),
     minWidth: 760,
     minHeight: 480,
     webPreferences: {

@@ -1,4 +1,5 @@
 import './state.js';
+import './app-version.js';
 import './time.js';
 import './nav.js';
 import './download.js';

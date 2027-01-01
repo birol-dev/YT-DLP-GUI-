@@ -107,6 +107,50 @@ nav .nav-btn {
   opacity: 1;
 }
 
+.sidebar-footer {
+  margin-top: auto;
+  padding: 0.75rem 1.5rem 1rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-shrink: 0;
+}
+
+.app-version {
+  font-size: 0.75rem;
+  color: hsl(var(--muted-foreground));
+}
+
+.app-update-btn {
+  background: hsl(var(--primary));
+  color: hsl(var(--primary-foreground));
+  border: none;
+  border-radius: 9999px;
+  padding: 0.25rem 0.625rem;
+  font: 600 0.6875rem/1.3 inherit;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.app-version-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1rem;
+  padding: 12px 16px;
+  background: hsl(var(--card));
+  border: 1px solid hsl(var(--border));
+  border-radius: var(--radius);
+}
+
+.app-version-title {
+  font-weight: 600;
+  font-size: 0.9rem;
+}
+
 .content {
   flex: 1;
   display: flex;
@@ -201,6 +245,82 @@ nav .nav-btn {
   font-size: 0.875rem;
 }
 
+/* These set their own display, which would win over the hidden attribute */
+.playlist-choice[hidden],
+.player-note[hidden],
+.ytdlp-channel-hint[hidden],
+.btn[hidden] {
+  display: none;
+}
+
+.playlist-choice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem 1.25rem;
+  margin: -0.25rem 0 1rem;
+  font-size: 0.8125rem;
+  color: hsl(var(--muted-foreground));
+}
+
+.playlist-choice label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  color: hsl(var(--foreground));
+  cursor: pointer;
+}
+
+.playlist-choice input {
+  accent-color: hsl(var(--primary));
+}
+
+.field-note {
+  margin-top: 0.5rem;
+  font-size: 0.8125rem;
+  color: hsl(var(--muted-foreground));
+}
+
+.text-button {
+  background: none;
+  border: none;
+  padding: 0;
+  color: hsl(var(--foreground));
+  font: inherit;
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.player-note {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  padding: 1.5rem;
+  text-align: center;
+  font-size: 0.8125rem;
+  color: hsl(var(--muted-foreground));
+  background: #000;
+}
+
+.btn-stop {
+  height: 2rem;
+  margin-top: 0.75rem;
+  font-size: 0.75rem;
+  background-color: hsl(var(--secondary));
+  color: hsl(var(--secondary-foreground));
+  border: 1px solid hsl(var(--border));
+}
+
+.dependency-error {
+  margin-top: 1rem;
+  font-size: 0.8125rem;
+  color: hsl(0 84% 75%);
+  white-space: pre-line;
+}
+
 input[type="text"], input[type="password"], select {
   width: 100%;
   padding: 0.5rem 0.75rem;
@@ -256,6 +376,21 @@ option {
 
 .btn.primary:hover {
   background-color: hsl(var(--primary) / 0.9);
+}
+
+.btn.secondary {
+  background-color: hsl(var(--secondary));
+  color: hsl(var(--secondary-foreground));
+  border: 1px solid hsl(var(--border));
+  white-space: nowrap;
+}
+
+.btn.secondary:hover {
+  background-color: hsl(var(--accent));
+}
+
+#gif-fps {
+  accent-color: hsl(var(--primary));
 }
 
 .w-full { width: 100%; }
@@ -425,6 +560,21 @@ option {
   flex-direction: column;
   justify-content: center;
   gap: 0.25rem;
+}
+
+.recent-source {
+  background: none;
+  border: none;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.recent-source:hover {
+  color: hsl(var(--foreground));
 }
 
 .recent-meta {
@@ -827,7 +977,9 @@ option {
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   display: flex;
-  align-items: center;
+  align-items: safe center; /* a card taller than the window starts at the top and scrolls */
+  overflow-y: auto;
+  padding: 1rem 0;
   justify-content: center;
   z-index: 9999;
   opacity: 0;
@@ -1093,6 +1245,29 @@ option {
   font-weight: 400;
 }
 
+/* On a laptop-sized window the form below matters more than the greeting */
+@media (max-height: 820px) {
+  .tab-header-greeting {
+    margin-bottom: 1.25rem;
+  }
+
+  .greeting-title {
+    font-size: 1.5rem;
+  }
+
+  .greeting-subtitle {
+    font-size: 0.875rem;
+  }
+
+  .weather-card.weather-widget {
+    padding: 0.5rem 1rem;
+  }
+
+  .weather-widget .weather-time-row {
+    display: none;
+  }
+}
+
 /* Weather Widget */
 .weather-card {
   background-color: hsl(var(--card));
@@ -1260,7 +1435,9 @@ option {
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   display: flex;
-  align-items: center;
+  align-items: safe center; /* a card taller than the window starts at the top and scrolls */
+  overflow-y: auto;
+  padding: 1rem 0;
   justify-content: center;
   z-index: 9998;
   opacity: 0;

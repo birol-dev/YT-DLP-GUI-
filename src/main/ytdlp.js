@@ -6,6 +6,7 @@ const fs = require('fs');
 const https = require('https');
 const os = require('os');
 const ctx = require('./ctx');
+const { describeYtDlpError } = require('./ytdlp-output');
 
 function isYtDlpSwitchInProgress(win, errorChannel = 'download-error') {
   if (ytDlpChannelSwitchInProgress) {
@@ -191,33 +192,38 @@ function formatInstagramDownloadError(code, stderr, label) {
     // Killed (user cancelled / channel switch)
     return `[INSTAGRAM ${label}] Cancelled`;
   }
-  let msg = `[INSTAGRAM ${label}] Download failed with code ${code}`;
   const combined = (stderr || '').toLowerCase();
   if (
     combined.includes('empty media response') ||
     combined.includes('login required') ||
     combined.includes('rate-limit')
   ) {
-    if (!ctx.settings.cookiesFromBrowser) {
-      msg += '. Instagram may require login cookies — open Settings and configure Browser Cookies (close the browser first).';
-    } else {
-      msg += '. Close your browser completely and retry, or verify the post opens when logged into Instagram.';
-    }
+    let msg = `[INSTAGRAM ${label}] Instagram did not hand out this post.`;
+    msg += ctx.settings.cookiesFromBrowser
+      ? ' Check that the post opens while you are signed in to Instagram, then try again.'
+      : ' Sign in to Instagram on the Browser tab, then pick "In-App Browser" under Browser Cookies in Settings.';
     if (normalizeYtDlpChannel(ctx.settings.ytDlpChannel) !== 'master') {
-      msg += ' For Instagram without cookies, switch yt-dlp to the Master channel in Settings.';
+      msg += ' Switching yt-dlp to the Master channel in Settings can help too.';
     }
+    return msg;
   }
-  return msg;
+  return `[INSTAGRAM ${label}] ${describeYtDlpError(stderr) || `Download failed with code ${code}.`}`;
 }
+
+// A download that is still running writes to its temporary file all the time, so only files nobody
+// touched for a while are leftovers. yt-dlp and FFmpeg can be installing at the same moment.
+const STALE_TEMP_FILE_MS = 10 * 60 * 1000;
 
 async function cleanupOldBinaries(dir) {
   try {
     if (!fs.existsSync(dir)) return;
     const entries = fs.readdirSync(dir);
     for (const file of entries) {
-      if (file.includes('.old_') || file.endsWith('.tmp') || file.includes('.tmp_')) {
+      const isTemp = file.endsWith('.tmp') || file.includes('.tmp_');
+      if (file.includes('.old_') || isTemp) {
         const fullPath = path.join(dir, file);
         try {
+          if (isTemp && Date.now() - fs.statSync(fullPath).mtimeMs < STALE_TEMP_FILE_MS) continue;
           fs.unlinkSync(fullPath);
         } catch (e) {
           // File may still be locked by another process
@@ -397,7 +403,17 @@ async function readYtDlpVersionInfo() {
   };
 }
 
-async function downloadYtDlpFromChannel(win, channel, { onProgress } = {}) {
+// One install at a time, in the order they were asked for: when the user switches channels while an
+// automatic update is still downloading, the switch has to be the one that stays.
+let ytDlpInstallQueue = Promise.resolve();
+
+function downloadYtDlpFromChannel(win, channel, options = {}) {
+  const install = ytDlpInstallQueue.then(() => installYtDlpFromChannel(win, channel, options));
+  ytDlpInstallQueue = install.catch(() => {});
+  return install;
+}
+
+async function installYtDlpFromChannel(win, channel, { onProgress } = {}) {
   if (!fs.existsSync(ctx.localBinDir)) {
     fs.mkdirSync(ctx.localBinDir, { recursive: true });
   }
@@ -605,44 +621,11 @@ async function syncYtDlpChannel(win, { ensureLocal = false, silent = false } = {
 }
 
 
-let nodeBinaryForYtDlp; // looked up once: the search starts a blocking child process
-
-function resolveNodeBinaryForYtDlp() {
-  if (nodeBinaryForYtDlp === undefined) nodeBinaryForYtDlp = findNodeBinaryForYtDlp();
-  return nodeBinaryForYtDlp;
-}
-
-function findNodeBinaryForYtDlp() {
-  const envCandidates = [
-    process.env.YTDLP_NODE_PATH,
-    process.env.npm_node_execpath,
-    process.env.NODE_BINARY
-  ].filter(Boolean);
-
-  for (const c of envCandidates) {
-    try {
-      if (c && fs.existsSync(c)) return c;
-    } catch {
-      /* ignore */
-    }
-  }
-
-  // Prefer a real Node binary — Electron's process.execPath is not a Node runtime.
-  for (const name of ['node', 'nodejs']) {
-    try {
-      const found = spawnSync(process.platform === 'win32' ? 'where' : 'which', [name], {
-        encoding: 'utf8',
-        windowsHide: true
-      });
-      if (found.status === 0) {
-        const line = String(found.stdout || '').split(/\r?\n/).map((s) => s.trim()).find(Boolean);
-        if (line && fs.existsSync(line)) return line;
-      }
-    } catch {
-      /* ignore */
-    }
-  }
-  return null;
+// YouTube only hands out all of its formats to clients that solve a JavaScript challenge, so yt-dlp
+// needs a JavaScript runtime. Hardly anyone has one installed, but this app is one: with this variable
+// set, its own program file runs as plain Node. Every yt-dlp process has to be started with these options.
+function getYtDlpSpawnOptions() {
+  return { windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } };
 }
 
 function getYtDlpRuntimePrefixArgs() {
@@ -656,12 +639,9 @@ function getYtDlpRuntimePrefixArgs() {
     /* ignore */
   }
 
-  const nodePath = resolveNodeBinaryForYtDlp();
-  if (nodePath) {
-    prefix.push('--js-runtimes', `node:${nodePath}`);
-    // Keep YouTube challenge solvers available so H.264 formats stay extractable
-    prefix.push('--remote-components', 'ejs:github');
-  }
+  prefix.push('--js-runtimes', `node:${process.execPath}`);
+  // Lets yt-dlp fetch newer challenge solvers when YouTube changes faster than yt-dlp is released
+  prefix.push('--remote-components', 'ejs:github');
   return prefix;
 }
 
@@ -676,9 +656,7 @@ async function runYtDlpProcess(args, cookieConfig, timeoutMs = 90000, meta = {})
   const runtimePrefix = shouldSkipRuntimePrefix(args, meta) ? [] : getYtDlpRuntimePrefixArgs();
   const cookieArgs = await appendYtDlpCookieArgs([...runtimePrefix, ...args], cookieConfig);
   return new Promise((resolve) => {
-    const proc = spawn(ctx.getYtDlpPath(), cookieArgs, {
-      windowsHide: true
-    });
+    const proc = spawn(ctx.getYtDlpPath(), cookieArgs, getYtDlpSpawnOptions());
     // Info/version probes and updates are not downloads; downloads that go through here (an `-o` output) are.
     // Updates use 'other' so the Cancel button never kills a self-update halfway through writing the binary.
     const group = meta.group || (args.includes('-o') ? 'download' : (args.includes('--update-to') ? 'other' : 'probe'));
@@ -703,7 +681,7 @@ async function runYtDlpProcess(args, cookieConfig, timeoutMs = 90000, meta = {})
       finish({
         code: -2,
         stdout,
-        stderr: `${stderr}\nTimed out after ${Math.round(timeoutMs / 1000)}s. Close the browser and try again.`.trim(),
+        stderr: `${stderr}\nTimed out after ${Math.round(timeoutMs / 1000)}s.`.trim(),
         timedOut: true
       });
     }, timeoutMs);
@@ -753,13 +731,15 @@ function parseYtDlpCookieError(stderr, timedOut = false) {
   if (lower.includes('could not copy') && lower.includes('cookie')) {
     return {
       message: 'Could not read the browser cookie database.',
-      tip: 'Close the selected browser completely (all windows), then run the test again. Chromium browsers lock their cookie file while open.'
+      tip: 'Close the browser completely, including its tray icon, then run the test again. If that does not help, pick "In-App Browser" here and sign in on the Browser tab.'
     };
   }
   if (lower.includes('failed to decrypt') || lower.includes('keyring')) {
     return {
       message: 'Cookies were found but could not be decrypted.',
-      tip: 'On Linux, you may need a keyring option. On Windows, close the browser and retry.'
+      tip: process.platform === 'linux'
+        ? 'You may need to unlock your keyring, or pick "In-App Browser" here and sign in on the Browser tab.'
+        : 'Chrome, Edge and similar browsers encrypt their cookies so that other apps cannot read them. Pick Firefox, or pick "In-App Browser" here and sign in on the Browser tab.'
     };
   }
   if (lower.includes('unsupported browser') || lower.includes('no such browser')) {
@@ -1014,13 +994,9 @@ async function checkUpdates(win, retryCount = 0) {
   const targetChannel = normalizeYtDlpChannel(ctx.settings.ytDlpChannel);
 
   if (ctx.activeYtDlpProcesses.size > 0 || ytDlpChannelSwitchInProgress) {
-    const activeCommands = Array.from(ctx.activeYtDlpProcesses).map(p => {
-      const args = p.spawnargs ? p.spawnargs.slice(1).join(' ') : '';
-      return `${path.basename(p.spawnfile || 'yt-dlp')} ${args}`;
-    });
-    const reason = ytDlpChannelSwitchInProgress 
-      ? 'channel switch in progress' 
-      : `active tasks: ${activeCommands.join(', ')}`;
+    const reason = ytDlpChannelSwitchInProgress
+      ? 'a channel switch is running'
+      : 'it is working on another task';
 
     if (retryCount < 3) {
       if (win && !win.isDestroyed()) {
@@ -1034,14 +1010,14 @@ async function checkUpdates(win, retryCount = 0) {
       }
     } else {
       if (win && !win.isDestroyed()) {
-        win.webContents.send('update-log', `[yt-dlp update] Update check postponed: yt-dlp is currently busy (${reason}).`);
+        win.webContents.send('update-log', `[yt-dlp update] Update check skipped for now (${reason}).`);
       }
     }
     return {
       item: 'yt-dlp',
       status: 'postponed',
       channel: targetChannel,
-      message: `yt-dlp busy (${reason})`
+      message: `yt-dlp was not checked, because ${reason}.`
     };
   }
 
@@ -1056,8 +1032,19 @@ async function checkUpdates(win, retryCount = 0) {
 
   try {
     // 1. Try yt-dlp built-in update check first without passing browser cookies
-    const updateResult = await runYtDlpProcess(['--update-to', targetChannel], false, 35000);
+    let updateProc = null;
+    const updateResult = await runYtDlpProcess(['--update-to', targetChannel], false, 35000, { onProc: (proc) => { updateProc = proc; } });
     versionInfoCache = null; // it may just have replaced itself
+    if (!updateResult.timedOut && ctx.wasProcessStopped(updateProc)) {
+      // Stopped by a channel switch or a forced update, which installs its own build. The fallback below
+      // would put the old channel back on top of it.
+      return {
+        item: 'yt-dlp',
+        status: 'postponed',
+        channel: targetChannel,
+        message: 'yt-dlp was not checked, because another build is being installed.'
+      };
+    }
     const combined = `${updateResult.stdout}\n${updateResult.stderr}`;
 
     const updateSucceeded = updateResult.code === 0 ||
@@ -1216,7 +1203,7 @@ ctx.forceUpdateYtDlp = forceUpdateYtDlp;
 ctx.syncYtDlpChannel = syncYtDlpChannel;
 ctx.runYtDlpProcess = runYtDlpProcess;
 ctx.getYtDlpRuntimePrefixArgs = getYtDlpRuntimePrefixArgs;
-ctx.resolveNodeBinaryForYtDlp = resolveNodeBinaryForYtDlp;
+ctx.getYtDlpSpawnOptions = getYtDlpSpawnOptions;
 ctx.hasCookieExtractionFailure = hasCookieExtractionFailure;
 ctx.parseYtDlpCookieError = parseYtDlpCookieError;
 ctx.cleanYtDlpError = cleanYtDlpError;

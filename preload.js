@@ -5,6 +5,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   downloadAudio: (data) => ipcRenderer.send('download-audio', data),
   downloadInstagram: (data) => ipcRenderer.send('download-instagram', data),
   continueAnyway: () => ipcRenderer.send('continue-anyway'),
+  retrySetup: () => ipcRenderer.send('retry-setup'),
+  getAppVersion: () => ipcRenderer.invoke('get-app-version'),
   downloadSubtitles: (data) => ipcRenderer.send('download-subtitles', data),
   openFolder: (filePath) => ipcRenderer.send('open-folder', filePath),
   openFile: (filePath) => ipcRenderer.send('open-file', filePath),

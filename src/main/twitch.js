@@ -23,13 +23,6 @@ const TWITCH_INFO_TTL_MS = 5 * 60 * 1000;
 const twitchInfoCache = new Map();
 const inFlightTwitchInfo = new Map();
 
-function getTwitchDownloadDir() {
-  const baseDir = ctx.settings.downloadDir || app.getPath('downloads');
-  const dir = path.join(baseDir, TWITCH_SUBFOLDER);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  return dir;
-}
-
 function readPrintedFilePath(printFile) {
   try {
     if (!printFile || !fs.existsSync(printFile)) return '';
@@ -136,10 +129,10 @@ ipcMain.on('download-twitch-vod', async (event, payload) => {
   const cancelToken = typeof ctx.getDownloadCancelToken === 'function' ? ctx.getDownloadCancelToken() : null;
 
   let built;
-  let twitchDir;
+  const twitchDir = ctx.prepareDownloadFolder(win, label, TWITCH_SUBFOLDER);
+  if (!twitchDir) return;
   const printFile = path.join(app.getPath('temp'), `ytdlp-gui-twitch-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.txt`);
   try {
-    twitchDir = getTwitchDownloadDir();
     built = buildTwitchDownloadArgs({
       url: data.url,
       mode: data.mode,
@@ -152,7 +145,7 @@ ipcMain.on('download-twitch-vod', async (event, payload) => {
       precise: !!data.precise,
       embedMetadata: data.embedMetadata !== false,
       fragments: data.fragments,
-      outDir: twitchDir,
+      outDir: twitchDir.replace(/%/g, '%%'), // yt-dlp reads a single "%" as a placeholder
       pathSep: path.sep,
       printToFile: printFile
     });
@@ -164,13 +157,7 @@ ipcMain.on('download-twitch-vod', async (event, payload) => {
   const { args, range, isAudio } = built;
   let finalArgs;
   try {
-    const runtimePrefix = typeof ctx.getYtDlpRuntimePrefixArgs === 'function' ? ctx.getYtDlpRuntimePrefixArgs() : [];
-    const hasFfmpegLoc = runtimePrefix.includes('--ffmpeg-location');
-    const prefixed = [...runtimePrefix, ...args];
-    if (!hasFfmpegLoc && fs.existsSync(ctx.localFfmpeg)) {
-      prefixed.unshift('--ffmpeg-location', ctx.localBinDir);
-    }
-    finalArgs = await ctx.appendYtDlpCookieArgs(prefixed);
+    finalArgs = await ctx.appendYtDlpCookieArgs([...ctx.ytDlpRuntimeArgs(), ...args]);
   } catch (err) {
     try { fs.unlinkSync(printFile); } catch {}
     ctx.safeSend(win, 'download-error', `${label} Failed to prepare download: ${err.message}`);
@@ -190,7 +177,7 @@ ipcMain.on('download-twitch-vod', async (event, payload) => {
   const downloadStartedAt = Date.now();
   let ytProcess;
   try {
-    ytProcess = spawn(ctx.getYtDlpPath(), finalArgs, { windowsHide: true });
+    ytProcess = spawn(ctx.getYtDlpPath(), finalArgs, ctx.getYtDlpSpawnOptions());
   } catch (err) {
     try { fs.unlinkSync(printFile); } catch {}
     ctx.safeSend(win, 'download-error', `${label} Failed to start yt-dlp: ${err.message}`);
@@ -286,4 +273,4 @@ ipcMain.on('download-twitch-vod', async (event, payload) => {
   });
 });
 
-module.exports = { getTwitchDownloadDir };
+module.exports = {};

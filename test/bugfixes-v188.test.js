@@ -31,8 +31,8 @@ describe('Linux Live-Test Log Bugfix Audit (v1.8.8)', () => {
     // Check that greedy sub-langs is gone
     assert.doesNotMatch(mainCode, /`\$\{subLang\}\.\*`/, 'main process must NOT use greedy ${subLang}.* which triggers HTTP 429');
     
-    // Check scoped language arguments
-    assert.ok(mainCode.includes('${subLang},${subLang}-orig,${subLang}-${subLang}'), 'main process must use scoped sub-langs arguments');
+    // Languages are scoped in subtitleAttempts(), see test/reliability-sweep.test.js
+    assert.match(mainCode, /function subtitleAttempts\(lang\)/, 'main process must use scoped sub-langs arguments');
     assert.ok(mainCode.includes('no-live-chat'), 'main process must include no-live-chat compat option');
     
     // Check close handler verifies file on disk
@@ -60,15 +60,16 @@ describe('Linux Live-Test Log Bugfix Audit (v1.8.8)', () => {
     assert.match(cssContent, /@keyframes inputShake/, 'styles.css must define @keyframes inputShake');
     
     // Check validation is used on video, audio, subs, instagram, and clipper
-    assert.match(rendererCode, /validateUrlInput\(inputEl,\s*['"]YouTube video URL['"]\)/);
-    assert.match(rendererCode, /validateUrlInput\(inputEl,\s*['"]YouTube audio URL['"]\)/);
+    assert.strictEqual((rendererCode.match(/validateUrlInput\(inputEl,\s*['"]video URL['"]\)/g) || []).length, 2, 'video and audio tab');
     assert.match(rendererCode, /validateUrlInput\(inputEl,\s*['"]YouTube subtitles URL['"]\)/);
     assert.match(rendererCode, /validateUrlInput\(inputEl,\s*['"]Instagram URL['"]\)/);
-    assert.match(rendererCode, /validateUrlInput\(clipperUrlInput,\s*['"]YouTube video URL['"]\)/);
+    assert.match(rendererCode, /validateUrlInput\(clipperUrlInput,\s*['"]video URL['"]\)/);
+    assert.match(rendererCode, /validateUrlInput\(dividerUrlInput,\s*['"]video URL['"]\)/);
+    assert.match(rendererCode, /validateUrlInput\(musicFinderUrlInput,\s*['"]video URL['"]\)/);
   });
 
   test('6. Native clipboard IPC provides reliable Copy Path feedback', () => {
-    assert.match(mainCode, /ipcMain\.handle\(\s*['"]copy-to-clipboard['"],\s*async\s*\(_event,\s*text\)\s*=>\s*\{\s*if\s*\(typeof text === 'string'\)\s*\{\s*clipboard\.writeText\(text\);/);
+    assert.match(mainCode, /ipcMain\.handle\(\s*['"]copy-to-clipboard['"],\s*async\s*\(_event,\s*text\)\s*=>\s*\{\s*if\s*\(typeof text === 'string'\)\s*\{\s*await clipboard\.writeText\(text\);/);
     assert.match(preloadCode, /copyToClipboard:\s*\(text\)\s*=>\s*ipcRenderer\.invoke\(['"]copy-to-clipboard['"],\s*text\)/);
     assert.match(rendererCode, /function flashCopyPathButton\s*\(/);
     assert.match(rendererCode, /flashCopyPathButton\(elements\.copyPath\);\s*copyTextToClipboard\(filePath\)/);

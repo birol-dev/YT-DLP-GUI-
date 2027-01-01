@@ -7,16 +7,14 @@ const https = require('https');
 const os = require('os');
 const crypto = require('crypto');
 const ctx = require('./ctx');
+const { ensureSaveFolder } = require('./folders');
 const { createLineSplitter } = require('./ytdlp-output');
 
 let isGifBusy = false;
+let gifCancelRequested = false; // also covers the moment between the two FFmpeg passes
 
 function getGifOutputPath(inputPath) {
-  const baseDir = ctx.settings.downloadDir || app.getPath('downloads');
-  const gifOutputDir = path.join(baseDir, 'gif-exports');
-  if (!fs.existsSync(gifOutputDir)) {
-    fs.mkdirSync(gifOutputDir, { recursive: true });
-  }
+  const gifOutputDir = ensureSaveFolder('gif-exports');
   const ext = path.extname(inputPath);
   const baseName = path.basename(inputPath, ext);
   // Unicode-safe sanitiser from divider.js (keeps non-ASCII titles readable)
@@ -80,10 +78,11 @@ ipcMain.handle('convert-video-to-gif', async (event, payload) => {
   let outputPath = '';
   let palettePath = '';
   isGifBusy = true;
+  gifCancelRequested = false;
 
   try {
     if (!inputPath || typeof inputPath !== 'string' || !fs.existsSync(inputPath) || !fs.statSync(inputPath).isFile()) {
-      const result = { success: false, error: 'Invalid input path.' };
+      const result = { success: false, error: 'The video file is no longer there. Pick it again.' };
       send('gif-finished', result);
       return result;
     }
@@ -139,12 +138,13 @@ ipcMain.handle('convert-video-to-gif', async (event, payload) => {
         '-y', palettePath
       ];
       runResult = await runGifFfmpeg(ffmpegPath, pass1Args, duration, (p) => emitProgress(p * 0.4));
+      if (gifCancelRequested) runResult.stopped = true;
       if (runResult.code === 0 && !runResult.stopped) {
         const pass2Args = [
           '-hide_banner', '-nostdin',
           '-ss', start.toFixed(3),
+          '-t', duration.toFixed(3), // has to stand before the video: in front of the palette it would limit only that
           '-i', inputPath,
-          '-t', duration.toFixed(3),
           '-i', palettePath,
           '-an', '-sn', '-dn',
           '-lavfi', `${scaleExpr}[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=3`,
@@ -168,7 +168,7 @@ ipcMain.handle('convert-video-to-gif', async (event, payload) => {
       runResult = await runGifFfmpeg(ffmpegPath, args, duration, emitProgress);
     }
 
-    if (runResult.code === 0) {
+    if (runResult.code === 0 && !runResult.stopped) {
       emitProgress(100);
       const result = { success: true, outputPath };
       send('gif-finished', result);
@@ -177,13 +177,13 @@ ipcMain.handle('convert-video-to-gif', async (event, payload) => {
 
     try { if (outputPath && fs.existsSync(outputPath)) fs.unlinkSync(outputPath); } catch {}
     if (runResult.stopped) {
-      return { success: false, error: 'GIF export was cancelled.' };
+      return { success: false, cancelled: true, error: 'GIF export was cancelled.' };
     }
     const errorMsg = runResult.spawnError
       ? `Failed to spawn FFmpeg: ${runResult.spawnError.message}`
       : (runResult.code === null
         ? 'GIF export was cancelled.'
-        : `FFmpeg process exited with code ${runResult.code}. Stderr: ${String(runResult.stderr || '').slice(-300)}`);
+        : `FFmpeg could not make this GIF: ${String(runResult.stderr || '').trim().split(/\r\n|\n|\r/).pop() || `exit code ${runResult.code}`}`);
     const result = { success: false, error: errorMsg };
     send('gif-finished', result);
     return result;
@@ -204,6 +204,7 @@ ipcMain.handle('convert-video-to-gif', async (event, payload) => {
 if (ipcMain) {
   ipcMain.handle('cancel-gif', async (event) => {
     const win = BrowserWindow ? BrowserWindow.fromWebContents(event.sender) : null;
+    gifCancelRequested = true;
     await ctx.stopAllBlockingTasks(win, 'user cancelled GIF export', {
       groups: ['gif'],
       alwaysNotify: ['gif']

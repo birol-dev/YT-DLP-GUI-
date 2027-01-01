@@ -15,6 +15,20 @@ const depProgressText = document.getElementById('dep-progress-text');
 const depProgressPercent = document.getElementById('dep-progress-percent');
 const depProgressFill = document.getElementById('dep-progress-fill');
 
+const depErrorText = document.getElementById('dep-error-text');
+const btnDepRetry = document.getElementById('btn-dep-retry');
+function showDependencyError(message) {
+  if (depErrorText) {
+    depErrorText.textContent = message;
+    depErrorText.hidden = !message;
+  }
+  if (btnDepRetry) btnDepRetry.hidden = !message;
+}
+btnDepRetry?.addEventListener('click', () => {
+  showDependencyError('');
+  window.electronAPI.retrySetup();
+});
+
 const btnDepContinue = document.getElementById('btn-dep-continue');
 if (btnDepContinue) {
   btnDepContinue.addEventListener('click', () => {
@@ -50,6 +64,7 @@ if (depModal) {
 
     switch (data.type) {
       case 'checking':
+        showDependencyError('');
         depModal.classList.add('active');
         if (depValYt) depValYt.textContent = 'Verifying...';
         if (depValFfmpeg) depValFfmpeg.textContent = 'Verifying...';
@@ -174,20 +189,19 @@ if (depModal) {
         if (depProgressText) depProgressText.textContent = 'Setup Error!';
         if (depProgressPercent) depProgressPercent.textContent = 'Fail';
         
-        if (depStatusYt && depStatusYt.classList.contains('downloading')) {
+        if (depStatusYt && depStatusYt.matches('.downloading, .extracting')) {
           depStatusYt.className = 'dependency-status-item error';
           if (depValYt) depValYt.textContent = 'Download failed';
         }
-        if (depStatusFfmpeg && depStatusFfmpeg.classList.contains('downloading')) {
+        if (depStatusFfmpeg && depStatusFfmpeg.matches('.downloading, .extracting')) {
           depStatusFfmpeg.className = 'dependency-status-item error';
           if (depValFfmpeg) depValFfmpeg.textContent = 'Download failed';
         }
-        if (depStatusFpcalc && depStatusFpcalc.classList.contains('downloading')) {
+        if (depStatusFpcalc && depStatusFpcalc.matches('.downloading, .extracting')) {
           depStatusFpcalc.className = 'dependency-status-item error';
           if (depValFpcalc) depValFpcalc.textContent = 'Download failed';
         }
-        
-        alert(`Failed to configure dependencies:\n${data.message}\n\nPlease check your internet connection or install them manually.`);
+        showDependencyError(`${data.message}\nCheck your internet connection, then try again.`);
         break;
     }
   });
@@ -294,9 +308,11 @@ export function updateOnboardingDependencyStatus(data) {
   const depProgressText = document.getElementById('onboarding-dep-progress-text');
   const depProgressPercent = document.getElementById('onboarding-dep-progress-percent');
   const depProgressFill = document.getElementById('onboarding-dep-progress-fill');
+  const depError = document.getElementById('onboarding-dep-error');
   
   switch (data.type) {
     case 'checking':
+      if (depError) depError.hidden = true;
       if (depValYt) depValYt.textContent = 'Verifying...';
       if (depValFfmpeg) depValFfmpeg.textContent = 'Verifying...';
       if (depValFpcalc) depValFpcalc.textContent = 'Verifying...';
@@ -413,20 +429,23 @@ export function updateOnboardingDependencyStatus(data) {
       const backBtn3 = document.getElementById('btn-onboarding-back-3');
       if (backBtn3) backBtn3.disabled = false;
       
-      if (depStatusYt && depStatusYt.classList.contains('downloading')) {
+      if (depStatusYt && depStatusYt.matches('.downloading, .extracting')) {
         depStatusYt.className = 'dependency-status-item error';
         if (depValYt) depValYt.textContent = 'Download failed';
       }
-      if (depStatusFfmpeg && depStatusFfmpeg.classList.contains('downloading')) {
+      if (depStatusFfmpeg && depStatusFfmpeg.matches('.downloading, .extracting')) {
         depStatusFfmpeg.className = 'dependency-status-item error';
         if (depValFfmpeg) depValFfmpeg.textContent = 'Download failed';
       }
-      if (depStatusFpcalc && depStatusFpcalc.classList.contains('downloading')) {
+      if (depStatusFpcalc && depStatusFpcalc.matches('.downloading, .extracting')) {
         depStatusFpcalc.className = 'dependency-status-item error';
         if (depValFpcalc) depValFpcalc.textContent = 'Download failed';
       }
       
-      alert(`Failed to configure dependencies:\n${data.message}\n\nPlease check your internet connection or install them manually.`);
+      if (depError) {
+        depError.textContent = `${data.message}\nCheck your internet connection, then press Retry Install.`;
+        depError.hidden = false;
+      }
       break;
   }
 }
@@ -443,6 +462,8 @@ export async function showOnboardingFlow() {
   if (onboardingNameInput && sysInfo.username) {
     onboardingNameInput.placeholder = sysInfo.username;
   }
+  const tempFormatSelect = document.getElementById('onboarding-temp-format');
+  if (tempFormatSelect) tempFormatSelect.value = state.currentSettings.tempFormat || 'celsius';
   
   // Setup onboarding city autocomplete
   const onboardingCityInput = document.getElementById('onboarding-city');
@@ -492,6 +513,7 @@ export async function showOnboardingFlow() {
     steps.forEach((s, idx) => {
       if (s) s.style.display = (idx + 1 === stepNum) ? 'block' : 'none';
     });
+    modal.scrollTop = 0;
     pills.forEach((p, idx) => {
       if (p) {
         if (idx + 1 === stepNum) {
@@ -621,7 +643,7 @@ export async function showOnboardingFlow() {
         weatherCity: ipLoc ? ipLoc.city : '',
         weatherLat: ipLoc ? ipLoc.lat : null,
         weatherLon: ipLoc ? ipLoc.lon : null,
-        tempFormat: 'fahrenheit',
+        tempFormat: state.currentSettings.tempFormat || 'celsius',
         musicFinderService: 'acoustid',
         acoustidKey: '',
         acrcloudKey: '',

@@ -71,6 +71,10 @@
           Settings
         </button>
       </nav>
+      <div class="sidebar-footer">
+        <span id="app-version" class="app-version"></span>
+        <button type="button" id="btn-app-update" class="app-update-btn" hidden></button>
+      </div>
     </aside>
 
     <main class="content">
@@ -97,8 +101,13 @@
             </div>
             <div class="card-content">
               <div class="form-group">
-                <label for="video-url">YouTube URL</label>
+                <label for="video-url">Video URL</label>
                 <input type="text" id="video-url" placeholder="https://www.youtube.com/watch?v=...">
+              </div>
+              <div id="video-playlist-choice" class="playlist-choice" role="radiogroup" aria-label="What to download" hidden>
+                <span>This video is part of a playlist.</span>
+                <label><input type="radio" name="video-playlist-scope" value="single" checked> Only this video</label>
+                <label><input type="radio" name="video-playlist-scope" value="all"> Whole playlist</label>
               </div>
               <div class="form-group">
                 <label for="video-quality">Max Quality</label>
@@ -109,6 +118,7 @@
                   <option value="480">480p</option>
                   <option value="360">360p</option>
                 </select>
+                <p id="video-quality-note" class="field-note" hidden>YouTube has no MP4 (H.264) above 1080p, so this downloads 1080p. <button type="button" id="btn-video-use-mkv" class="text-button">Use MKV for 4K</button></p>
               </div>
             </div>
             <div class="card-footer">
@@ -184,8 +194,13 @@
             </div>
             <div class="card-content">
               <div class="form-group">
-                <label for="audio-url">YouTube URL</label>
+                <label for="audio-url">Video URL</label>
                 <input type="text" id="audio-url" placeholder="https://www.youtube.com/watch?v=...">
+              </div>
+              <div id="audio-playlist-choice" class="playlist-choice" role="radiogroup" aria-label="What to download" hidden>
+                <span>This video is part of a playlist.</span>
+                <label><input type="radio" name="audio-playlist-scope" value="single" checked> Only this video</label>
+                <label><input type="radio" name="audio-playlist-scope" value="all"> Whole playlist</label>
               </div>
             </div>
             <div class="card-footer">
@@ -257,7 +272,7 @@
           <div class="card">
             <div class="card-header">
               <h2 class="card-title">Download Instagram Media</h2>
-              <p class="card-description">Downloads Reels, Posts, and IGTV videos as MP4 or extracts audio as MP3.</p>
+              <p id="instagram-card-desc" class="card-description">Downloads Reels, Posts, and IGTV videos as MP4 or extracts audio as MP3.</p>
             </div>
             <div class="card-content">
               <div class="form-group">
@@ -329,7 +344,7 @@
           <div class="card">
             <div class="card-header">
               <h2 class="card-title">Download Subtitles</h2>
-              <p class="card-description">Downloads available subtitles (VTT/SRT format).</p>
+              <p class="card-description">Saves a video's captions as a subtitle file, without the video itself.</p>
             </div>
             <div class="card-content">
               <div class="form-group">
@@ -354,10 +369,17 @@
                   <option value="tr">Turkish (tr)</option>
                 </select>
               </div>
+              <div class="form-group">
+                <label for="subs-format">File Format</label>
+                <select id="subs-format">
+                  <option value="srt">SRT (Premiere Pro, DaVinci Resolve, most players)</option>
+                  <option value="vtt">VTT (web video)</option>
+                </select>
+              </div>
             </div>
             <div class="card-footer form-group" style="display: flex; gap: 10px;">
-              <button id="btn-download-subs" class="btn primary flex-1">Download Selected</button>
-              <button id="btn-download-all-subs" class="btn flex-1" style="background-color: hsl(var(--secondary)); color: hsl(var(--secondary-foreground)); border: 1px solid hsl(var(--border));">Download All</button>
+              <button id="btn-download-subs" class="btn primary flex-1">Start Download</button>
+              <button id="btn-download-all-subs" class="btn flex-1" style="background-color: hsl(var(--secondary)); color: hsl(var(--secondary-foreground)); border: 1px solid hsl(var(--border));" title="Every subtitle that was uploaded with the video. Machine translations are left out.">Download All Languages</button>
             </div>
           </div>
 
@@ -426,6 +448,11 @@
                 </div>
               </div>
 
+              <!-- Inline Error -->
+              <div id="clipper-error" class="twitch-inline-error" role="alert" style="display: none;">
+                <span id="clipper-error-text"></span>
+              </div>
+
               <!-- Loading State -->
               <div id="clipper-loading" style="display: none; text-align: center; padding: 2rem;">
                 <div class="loading-spinner" style="margin: 0 auto;"></div>
@@ -482,7 +509,7 @@
                       <button id="btn-clipper-set-start" class="btn" style="background-color: hsl(var(--secondary)); color: hsl(var(--secondary-foreground)); border: 1px solid hsl(var(--border)); height: 1.75rem; font-size: 0.75rem; padding: 0 0.5rem;">Set Current</button>
                     </div>
                     <div style="display: flex; align-items: center; gap: 0.5rem;">
-                      <input type="text" id="clipper-start-time-str" value="00:00:00" style="text-align: center; font-family: monospace; font-size: 0.9rem;">
+                      <input type="text" id="clipper-start-time-str" aria-label="Start time" value="00:00:00" style="text-align: center; font-family: monospace; font-size: 0.9rem;">
                     </div>
                   </div>
 
@@ -493,7 +520,7 @@
                       <button id="btn-clipper-set-end" class="btn" style="background-color: hsl(var(--secondary)); color: hsl(var(--secondary-foreground)); border: 1px solid hsl(var(--border)); height: 1.75rem; font-size: 0.75rem; padding: 0 0.5rem;">Set Current</button>
                     </div>
                     <div style="display: flex; align-items: center; gap: 0.5rem;">
-                      <input type="text" id="clipper-end-time-str" value="00:00:00" style="text-align: center; font-family: monospace; font-size: 0.9rem;">
+                      <input type="text" id="clipper-end-time-str" aria-label="End time" value="00:00:00" style="text-align: center; font-family: monospace; font-size: 0.9rem;">
                     </div>
                   </div>
                 </div>
@@ -661,7 +688,7 @@
                       <span class="twitch-point-label">In Point (Start)</span>
                       <button id="btn-twitch-set-start" class="btn twitch-secondary-btn twitch-small-btn">Set Current</button>
                     </div>
-                    <input type="text" id="twitch-start-time-str" value="00:00:00" class="twitch-time-input">
+                    <input type="text" id="twitch-start-time-str" aria-label="Start time" value="00:00:00" class="twitch-time-input">
                   </div>
 
                   <div class="card flex-1" style="padding: 0.75rem; gap: 0.5rem; flex-direction: column;">
@@ -669,7 +696,7 @@
                       <span class="twitch-point-label">Out Point (End)</span>
                       <button id="btn-twitch-set-end" class="btn twitch-secondary-btn twitch-small-btn">Set Current</button>
                     </div>
-                    <input type="text" id="twitch-end-time-str" value="00:00:00" class="twitch-time-input">
+                    <input type="text" id="twitch-end-time-str" aria-label="End time" value="00:00:00" class="twitch-time-input">
                   </div>
                 </div>
 
@@ -862,9 +889,10 @@
                     <div class="loading-spinner" style="width: 28px; height: 28px; border-width: 3px;"></div>
                     <div style="flex: 1;">
                       <h4 id="musicfinder-progress-status-text" style="font-weight: 600; font-size: 0.9rem;">Initializing scanning...</h4>
-                      <p style="font-size: 0.75rem; color: hsl(var(--muted-foreground)); margin-top: 1px;">Processing media locally, zero data uploads</p>
+                      <p id="musicfinder-privacy-note" style="font-size: 0.75rem; color: hsl(var(--muted-foreground)); margin-top: 1px;">Only audio fingerprints are sent to AcoustID, never the file itself.</p>
                     </div>
                     <span id="musicfinder-progress-percent-text" style="font-size: 0.85rem; font-weight: 600; color: hsl(var(--foreground));">0%</span>
+                    <button type="button" id="btn-musicfinder-cancel" class="btn btn-stop" style="margin-top: 0;">Cancel</button>
                   </div>
                   <!-- Progress Bar -->
                   <div class="progress-track" style="width: 100%; height: 6px; background-color: hsl(var(--muted)); border-radius: 9999px; overflow: hidden; margin-bottom: 1rem;">
@@ -978,6 +1006,7 @@
                   <!-- Video Player Container -->
                   <div class="clipper-player-container" style="position: relative; background-color: #000; border-radius: var(--radius); border: 1px solid hsl(var(--border)); display: flex; justify-content: center; align-items: center; aspect-ratio: 16/9; max-height: 280px; overflow: hidden; flex-shrink: 0; width: 100%;">
                     <video id="divider-video-player" style="width: 100%; height: 100%; max-height: 280px;" preload="metadata" controls></video>
+                    <p id="divider-player-note" class="player-note" hidden>No preview for this format. Cutting works all the same: type the times below.</p>
                   </div>
 
                   <!-- Timeline & Scrubber -->
@@ -1029,7 +1058,7 @@
                     </div>
                     
                     <div style="margin-top: 0.75rem; padding-top: 0.75rem; border-top: 1px solid hsl(var(--border) / 0.5);">
-                      <div style="font-size: 0.65rem; color: hsl(var(--muted-foreground));">System Target Path</div>
+                      <div style="font-size: 0.65rem; color: hsl(var(--muted-foreground));">File Path</div>
                       <div id="meta-val-path" style="font-size: 0.725rem; font-family: monospace; color: hsl(var(--foreground) / 0.85); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px;" title="">--</div>
                     </div>
                   </div>
@@ -1045,6 +1074,7 @@
                       <div class="progress-track" style="width: 100%; height: 6px; background-color: hsl(var(--muted)); border-radius: 9999px; overflow: hidden; position: relative;">
                         <div id="divider-progress-fill" style="width: 0%; height: 100%; background-color: hsl(var(--primary)); border-radius: 9999px; transition: width 0.2s cubic-bezier(0.4, 0, 0.2, 1);"></div>
                       </div>
+                      <button type="button" id="btn-divider-cancel" class="btn btn-stop">Cancel</button>
                     </div>
                     <!-- Status message text/banners -->
                     <div id="divider-result-box" style="display: none; padding: 0.75rem 1rem; border-radius: var(--radius); font-size: 0.825rem; line-height: 1.4; border: 1px solid transparent; width: 100%;"></div>
@@ -1082,7 +1112,7 @@
                         <div class="divider-mode-image-wrapper">
                           <img src="assets/fast_split.png" alt="Fast Split" class="divider-mode-thumb" loading="lazy" decoding="async">
                         </div>
-                        <input type="radio" name="divider-mode" value="fast" checked>
+                        <input type="radio" name="divider-mode" aria-label="Fast Split" value="fast" checked>
                         <div class="divider-mode-header">
                           <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-zap"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
                           <div class="divider-mode-title" style="font-size: 0.8rem;">Fast Split</div>
@@ -1093,7 +1123,7 @@
                         <div class="divider-mode-image-wrapper">
                           <img src="assets/precise_split.png" alt="Precise Split" class="divider-mode-thumb" loading="lazy" decoding="async">
                         </div>
-                        <input type="radio" name="divider-mode" value="precise">
+                        <input type="radio" name="divider-mode" aria-label="Precise Split" value="precise">
                         <div class="divider-mode-header">
                           <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-crosshair"><circle cx="12" cy="12" r="10"/><line x1="22" y1="12" x2="18" y2="12"/><line x1="6" y1="12" x2="2" y2="12"/><line x1="12" y1="6" x2="12" y2="2"/><line x1="12" y1="22" x2="12" y2="18"/></svg>
                           <div class="divider-mode-title" style="font-size: 0.8rem;">Precise Split</div>
@@ -1104,7 +1134,7 @@
                         <div class="divider-mode-image-wrapper">
                           <img src="assets/equal_chunks.png" alt="Equal Chunks" class="divider-mode-thumb" loading="lazy" decoding="async">
                         </div>
-                        <input type="radio" name="divider-mode" value="chunks">
+                        <input type="radio" name="divider-mode" aria-label="Equal Chunks" value="chunks">
                         <div class="divider-mode-header">
                           <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-columns"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/></svg>
                           <div class="divider-mode-title" style="font-size: 0.8rem;">Equal Chunks</div>
@@ -1115,7 +1145,7 @@
                         <div class="divider-mode-image-wrapper">
                           <img src="assets/spatial_split.png" alt="Spatial Split" class="divider-mode-thumb" loading="lazy" decoding="async">
                         </div>
-                        <input type="radio" name="divider-mode" value="spatial">
+                        <input type="radio" name="divider-mode" aria-label="Spatial Split" value="spatial">
                         <div class="divider-mode-header">
                           <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-layout-grid"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>
                           <div class="divider-mode-title" style="font-size: 0.8rem;">Spatial Split</div>
@@ -1155,7 +1185,7 @@
                               <span style="font-size: 0.725rem; font-weight: 600; color: hsl(var(--muted-foreground)); text-transform: uppercase;">Start Marker</span>
                               <button id="btn-divider-set-start" class="btn" style="background-color: hsl(var(--secondary)); color: hsl(var(--secondary-foreground)); border: 1px solid hsl(var(--border)); height: 1.5rem; font-size: 0.7rem; padding: 0 0.4rem;">Set Current</button>
                             </div>
-                            <input type="text" id="divider-start-time-str" value="00:00:00.000" style="text-align: center; font-family: monospace; font-size: 0.85rem; padding: 0.2rem; height: 1.75rem;">
+                            <input type="text" id="divider-start-time-str" aria-label="Start time" value="00:00:00.000" style="text-align: center; font-family: monospace; font-size: 0.85rem; padding: 0.2rem; height: 1.75rem;">
                           </div>
 
                           <div class="card flex-1" style="padding: 0.75rem; gap: 0.5rem; flex-direction: column; background-color: hsl(var(--card)); border-color: hsl(var(--border));">
@@ -1163,7 +1193,7 @@
                               <span style="font-size: 0.725rem; font-weight: 600; color: hsl(var(--muted-foreground)); text-transform: uppercase;">End Marker</span>
                               <button id="btn-divider-set-end" class="btn" style="background-color: hsl(var(--secondary)); color: hsl(var(--secondary-foreground)); border: 1px solid hsl(var(--border)); height: 1.5rem; font-size: 0.7rem; padding: 0 0.4rem;">Set Current</button>
                             </div>
-                            <input type="text" id="divider-end-time-str" value="00:00:00.000" style="text-align: center; font-family: monospace; font-size: 0.85rem; padding: 0.2rem; height: 1.75rem;">
+                            <input type="text" id="divider-end-time-str" aria-label="End time" value="00:00:00.000" style="text-align: center; font-family: monospace; font-size: 0.85rem; padding: 0.2rem; height: 1.75rem;">
                           </div>
                         </div>
 
@@ -1272,6 +1302,7 @@
                   <!-- Video Player Container -->
                   <div class="clipper-player-container" style="position: relative; background-color: #000; border-radius: var(--radius); border: 1px solid hsl(var(--border)); display: flex; justify-content: center; align-items: center; aspect-ratio: 16/9; max-height: 280px; overflow: hidden; flex-shrink: 0; width: 100%;">
                     <video id="gif-video-player" style="width: 100%; height: 100%; max-height: 280px;" preload="metadata" controls></video>
+                    <p id="gif-player-note" class="player-note" hidden>No preview for this format. The export works all the same: type the times below.</p>
                   </div>
 
                   <!-- Timeline & Scrubber -->
@@ -1331,27 +1362,27 @@
                     <!-- Configuration Form -->
                     <div style="display: flex; flex-direction: column; gap: 1rem; width: 100%;">
                       <!-- Trim Inputs -->
-                      <div class="form-row" style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem;">
+                      <div class="form-row" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 0.75rem;">
                         <div class="form-group" style="margin-bottom: 0;">
                           <label for="gif-start-time-str">Start Time</label>
                           <div class="input-with-action">
                             <input type="text" id="gif-start-time-str" value="00:00:00.000" style="text-align: center; font-family: monospace;">
-                            <button id="btn-gif-set-start" class="btn" style="padding: 0 0.5rem; height: 2rem; min-width: auto; font-size: 0.75rem;" title="Set to current playhead time">Set</button>
+                            <button id="btn-gif-set-start" class="btn secondary" style="padding: 0 0.75rem; height: 2rem; min-width: auto; font-size: 0.75rem;" title="Set to current playhead time">Set</button>
                           </div>
                         </div>
                         <div class="form-group" style="margin-bottom: 0;">
                           <label for="gif-end-time-str">End Time</label>
                           <div class="input-with-action">
                             <input type="text" id="gif-end-time-str" value="00:00:00.000" style="text-align: center; font-family: monospace;">
-                            <button id="btn-gif-set-end" class="btn" style="padding: 0 0.5rem; height: 2rem; min-width: auto; font-size: 0.75rem;" title="Set to current playhead time">Set</button>
+                            <button id="btn-gif-set-end" class="btn secondary" style="padding: 0 0.75rem; height: 2rem; min-width: auto; font-size: 0.75rem;" title="Set to current playhead time">Set</button>
                           </div>
                         </div>
                       </div>
 
                       <div style="display: flex; gap: 10px; width: 100%;">
-                        <button id="btn-gif-go-start" class="btn secondary" style="flex: 1; height: 2rem; font-size: 0.75rem;">Seek Start</button>
-                        <button id="btn-gif-preview-clip" class="btn secondary" style="flex: 2; height: 2rem; font-size: 0.75rem;">Preview Segment</button>
-                        <button id="btn-gif-go-end" class="btn secondary" style="flex: 1; height: 2rem; font-size: 0.75rem;">Seek End</button>
+                        <button id="btn-gif-go-start" class="btn secondary" style="flex: 1 1 auto; height: 2rem; padding: 0 0.5rem; font-size: 0.75rem;">Go to Start</button>
+                        <button id="btn-gif-preview-clip" class="btn secondary" style="flex: 2 1 auto; height: 2rem; padding: 0 0.5rem; font-size: 0.75rem;">Preview Segment</button>
+                        <button id="btn-gif-go-end" class="btn secondary" style="flex: 1 1 auto; height: 2rem; padding: 0 0.5rem; font-size: 0.75rem;">Go to End</button>
                       </div>
 
                       <!-- Resolution Selector -->
@@ -1391,6 +1422,7 @@
                       <div class="progress-bar-container" style="height: 8px; background-color: hsl(var(--muted)); border-radius: 9999px; overflow: hidden; width: 100%;">
                         <div id="gif-progress-bar" style="height: 100%; width: 0%; background-color: hsl(var(--primary)); transition: width 0.1s ease;"></div>
                       </div>
+                      <button type="button" id="btn-gif-cancel" class="btn btn-stop">Cancel</button>
                     </div>
 
                     <!-- Success / Results Panel -->
@@ -2043,7 +2075,7 @@
               
               <!-- Address bar -->
               <div class="input-with-action" style="flex: 1; display: flex; gap: 6px;">
-                <input type="text" id="browser-address-bar" value="https://www.google.com" placeholder="Search Google or enter website URL">
+                <input type="text" id="browser-address-bar" aria-label="Web address or search" value="https://www.google.com" placeholder="Search Google or enter website URL">
                 <button id="btn-browser-go" class="btn primary" style="min-width: 60px;">Go</button>
               </div>
 
@@ -2078,7 +2110,7 @@
         <!-- RECENTS TAB -->
         <section id="recents-tab" class="tab-content h-full">
           <div class="card h-full flex-col">
-            <div class="card-header" style="display: flex; justify-content: space-between; align-items: flex-start; gap: 15px;">
+            <div class="card-header" style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 15px;">
               <div>
                 <h2 class="card-title">Recent Downloads</h2>
                 <p class="card-description">Your past downloading activity.</p>
@@ -2123,7 +2155,7 @@
                 <h3 class="settings-section-title">Storage & Directory</h3>
                 
                 <div class="form-group">
-                  <label>Base Save Location</label>
+                  <label for="settings-save-dir">Base Save Location</label>
                   <div class="input-with-action">
                     <input type="text" id="settings-save-dir" readonly placeholder="Default Downloads Folder" style="cursor: default;">
                     <button id="btn-select-dir" class="btn" style="background-color: hsl(var(--secondary)); color: hsl(var(--secondary-foreground)); border: 1px solid hsl(var(--border)); height: 2.25rem;">Browse</button>
@@ -2252,7 +2284,7 @@
                   </div>
 
                   <div class="form-group flex-1" id="settings-cookies-file-container" style="display: none;">
-                    <label>Custom Cookies File (.txt)</label>
+                    <label for="settings-cookies-file-path">Custom Cookies File (.txt)</label>
                     <div class="input-with-action">
                       <input type="text" id="settings-cookies-file-path" readonly placeholder="No file selected" style="cursor: default;">
                       <button type="button" id="btn-select-cookies-file" class="btn" style="background-color: hsl(var(--secondary)); color: hsl(var(--secondary-foreground)); border: 1px solid hsl(var(--border)); height: 2.25rem;">Browse</button>
@@ -2305,6 +2337,15 @@
                 </div>
 
                 <div id="dependency-update-result-box" class="cookies-test-status" style="display: none; margin-bottom: 1rem;" role="status" aria-live="polite"></div>
+
+                <!-- The app itself -->
+                <div class="app-version-row">
+                  <div>
+                    <span class="app-version-title">YT-DLP GUI</span>
+                    <p id="app-version-info" class="settings-help" style="margin: 0;"></p>
+                  </div>
+                  <button type="button" id="btn-open-app-release" class="btn" style="background-color: hsl(var(--secondary)); color: hsl(var(--secondary-foreground)); border: 1px solid hsl(var(--border)); height: 2.1rem; font-size: 0.75rem;" hidden>Open Download Page</button>
+                </div>
 
                 <!-- Dual Cards: yt-dlp & FFmpeg -->
                 <div class="settings-grid" style="gap: 1rem;">
@@ -2469,7 +2510,7 @@
                 <div style="display: flex; align-items: center; justify-content: space-between; gap: 1.5rem; flex-wrap: wrap;">
                   <div style="flex: 1; min-width: 250px;">
                     <span style="font-weight: 500; font-size: 0.875rem; display: block; margin-bottom: 4px;">Reset Welcome Onboarding</span>
-                    <span class="settings-help" style="margin-top: 0; display: block; line-height: 1.4;">Resets the application setup. The next time the application starts, you will see the welcome profile configurations and dependency check step.</span>
+                    <span class="settings-help" style="margin-top: 0; display: block; line-height: 1.4;">Shows the welcome steps again: your profile, the Music Finder keys and the check for yt-dlp and FFmpeg. Downloads and other settings stay as they are.</span>
                   </div>
                   <button id="btn-reset-onboarding" class="btn" style="background-color: hsl(var(--destructive) / 0.15); color: #ef4444; border: 1px solid hsl(var(--destructive) / 0.3); height: 2.25rem; font-weight: 600;">Reset Onboarding</button>
                 </div>
@@ -2481,7 +2522,7 @@
                 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
                 Settings saved!
               </span>
-              <button id="btn-save-settings" class="btn primary" style="width: 140px;">Save Changes</button>
+              <button id="btn-save-settings" class="btn primary" style="width: 140px; flex-shrink: 0;">Save Changes</button>
             </div>
           </div>
         </section>
@@ -2606,7 +2647,9 @@
         </div>
       </div>
       
-      <button id="btn-dep-continue" class="btn" style="margin-top: 1.5rem; width: 100%; background-color: hsl(var(--secondary)); color: hsl(var(--secondary-foreground)); border: 1px solid hsl(var(--border));">Continue Anyway</button>
+      <p id="dep-error-text" class="dependency-error" role="alert" hidden></p>
+      <button id="btn-dep-retry" class="btn primary" style="margin-top: 1.5rem; width: 100%;" type="button" hidden>Try Again</button>
+      <button id="btn-dep-continue" class="btn" style="margin-top: 0.75rem; width: 100%; background-color: hsl(var(--secondary)); color: hsl(var(--secondary-foreground)); border: 1px solid hsl(var(--border));">Continue Anyway</button>
     </div>
   </div>
 
@@ -2735,6 +2778,7 @@
             <div id="onboarding-dep-progress-fill" style="width: 0%; height: 100%; background-color: hsl(var(--primary)); border-radius: 9999px; transition: width 0.2s ease;"></div>
           </div>
         </div>
+        <p id="onboarding-dep-error" class="dependency-error" role="alert" hidden></p>
 
         <div class="onboarding-actions" style="margin-top: 2rem; width: 100%; display: flex; gap: 10px;">
           <button id="btn-onboarding-back-3" class="btn" style="background-color: hsl(var(--secondary)); color: hsl(var(--secondary-foreground)); border: 1px solid hsl(var(--border)); padding: 0 1rem;">Back</button>
@@ -2749,7 +2793,7 @@
   <div id="media-preview-modal" class="dependency-modal">
     <div class="dependency-card" style="width: 720px; max-width: 95%; padding: 1.5rem; text-align: left; position: relative;">
       <!-- Close Button -->
-      <button id="btn-preview-close" style="position: absolute; top: 12px; right: 12px; background: none; border: none; color: hsl(var(--muted-foreground)); cursor: pointer; display: flex; align-items: center; justify-content: center; width: 2rem; height: 2rem; border-radius: 50%;">
+      <button id="btn-preview-close" type="button" aria-label="Close preview" style="position: absolute; top: 12px; right: 12px; background: none; border: none; color: hsl(var(--muted-foreground)); cursor: pointer; display: flex; align-items: center; justify-content: center; width: 2rem; height: 2rem; border-radius: 50%;">
         <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
       </button>
 
@@ -2800,6 +2844,10 @@
         downloadAudio: () => {},
         downloadInstagram: () => {},
         continueAnyway: () => {},
+        retrySetup: () => {},
+        getAppVersion: async () => '0.0.0',
+        cancelGif: async () => ({ ok: true }),
+        cancelScan: async () => ({ ok: true }),
         downloadSubtitles: () => {},
         openFolder: (filePath) => console.log('Opening folder:', filePath),
         openFile: (filePath) => console.log('Opening file:', filePath),

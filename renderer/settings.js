@@ -1,4 +1,4 @@
-import { stopDownloadIndicator } from './download.js';
+import { stopDownloadIndicator, updateQualityNote } from './download.js';
 import { setupCityAutocomplete, showOnboardingFlow } from './onboarding.js';
 import { state } from './state.js';
 import { clearWeatherCache, geocodeCity, initAppDashboard, initWeatherAndClock, refreshGreeting } from './weather.js';
@@ -238,12 +238,13 @@ export async function performSaveSettings(isManual = false) {
       updateTabDescriptions(state.currentSettings);
 
       // Instantly update main panel options if present
-      if (document.getElementById('video-quality')) {
+      if (prevSettings.defaultQuality !== newSettings.defaultQuality && document.getElementById('video-quality')) {
         document.getElementById('video-quality').value = state.currentSettings.defaultQuality || '1080';
       }
-      if (document.getElementById('subs-lang')) {
+      if (prevSettings.defaultSubLang !== newSettings.defaultSubLang && document.getElementById('subs-lang')) {
         document.getElementById('subs-lang').value = state.currentSettings.defaultSubLang || 'en';
       }
+      updateQualityNote();
 
       await refreshYtDlpChannelInfo();
       await updateYtDlpChannelHintLabels();
@@ -810,7 +811,7 @@ if (btnCheckAllUpdates) {
       const summary = await window.electronAPI.checkAllUpdates();
       if (resultBox) {
         resultBox.style.display = 'block';
-        resultBox.className = `cookies-test-status ${summary?.hasError ? 'error' : 'success'}`;
+        resultBox.className = `cookies-test-status ${summary?.hasError ? 'error' : (summary?.incomplete ? 'warning' : 'success')}`;
         resultBox.innerHTML = `
           <div class="cookies-test-status-title">${escapeHtml(summary?.message || 'Update check completed.')}</div>
           <div class="cookies-test-status-detail">yt-dlp: ${escapeHtml(summary?.ytDlp?.message || summary?.ytDlp?.version || 'Checked')} • FFmpeg: ${escapeHtml(summary?.ffmpeg?.message || summary?.ffmpeg?.version || 'Checked')}</div>
@@ -863,14 +864,15 @@ if (btnForceUpdateFfmpeg) {
       }
       await refreshFfmpegInfo();
       syncDependencySummaryBox('ffmpeg', result?.version, result?.message);
-      showSaveIndicator(result?.message || 'FFmpeg updated', result?.status !== 'error');
+      showSaveIndicator(result?.message || 'FFmpeg updated', result?.status === 'updated' || result?.status === 'up-to-date');
 
       // Update toast to completed/success so it doesn't stay spinning on "Extracting..."
+      const settled = result?.status === 'updated' || result?.status === 'up-to-date';
       showUpdateToast({
-        title: result?.status === 'updated' ? 'FFmpeg Updated!' : (result?.status === 'error' ? 'Update Notice' : 'FFmpeg Up to Date'),
+        title: result?.status === 'updated' ? 'FFmpeg Updated!' : (settled ? 'FFmpeg Up to Date' : 'Update Notice'),
         detail: result?.message || 'FFmpeg is ready to use.',
-        type: result?.status === 'error' ? 'error' : 'success',
-        autoDismiss: result?.status === 'error' ? 8000 : 4000
+        type: settled ? 'success' : 'error',
+        autoDismiss: settled ? 4000 : 8000
       });
     } catch (err) {
       if (statusEl) {
@@ -961,9 +963,9 @@ if (window.electronAPI?.onDependencyUpdateStatus) {
           type: 'success',
           autoDismiss: 6000
         });
-      } else if (data.hasError) {
+      } else if (data.hasError || data.incomplete) {
         showUpdateToast({
-          title: 'Update Notice',
+          title: data.hasError ? 'Update Notice' : 'Not Everything Was Checked',
           detail: data.message,
           type: 'error',
           canRetry: true,
@@ -1011,7 +1013,10 @@ export function updateCookiesSettingsVisibility() {
     if (profileContainer) profileContainer.style.display = 'block';
     if (fileContainer) fileContainer.style.display = 'none';
     if (browserHelp) {
-      browserHelp.textContent = `Extract cookies from your local ${val.charAt(0).toUpperCase() + val.slice(1)} browser database. Close the browser completely before testing or downloading.`;
+      const name = val.charAt(0).toUpperCase() + val.slice(1);
+      browserHelp.textContent = val === 'firefox'
+        ? `Uses the cookies of ${name}. Sign in to the site there first.`
+        : `Uses the cookies of ${name}. Close it completely first. Recent versions encrypt their cookies; if the test fails, use "In-App Browser" or Firefox instead.`;
     }
   }
 }
@@ -1107,9 +1112,9 @@ const YTDLP_HINT_TABS = [
 
 export function getYtDlpHintMessage(variant) {
   if (variant === 'instagram') {
-    return 'If Instagram downloads fail, switch yt-dlp builds in Settings. Try <strong>Master</strong> first, then <strong>Nightly</strong> or <strong>Stable</strong> if needed.';
+    return 'If Instagram downloads keep failing, switch yt-dlp builds in Settings. Try <strong>Master</strong> first, then <strong>Nightly</strong> or <strong>Stable</strong>.';
   }
-  return 'If downloads fail, open Settings and try another yt-dlp build: <strong>Stable</strong>, <strong>Nightly</strong>, or <strong>Master</strong>.';
+  return 'If downloads keep failing, try another yt-dlp build in Settings: <strong>Stable</strong>, <strong>Nightly</strong>, or <strong>Master</strong>.';
 }
 
 export function openYtDlpChannelSettings() {
@@ -1131,8 +1136,14 @@ export function isYtDlpChannelHintDismissed() {
   }
 }
 
+// The hint is about failing downloads, so it stays out of the way until one fails.
+export function revealYtDlpChannelHints() {
+  document.querySelectorAll('.ytdlp-channel-hint').forEach((hint) => { hint.hidden = false; });
+}
+
 export function createYtDlpChannelHint(variant = 'default') {
   const hint = document.createElement('div');
+  hint.hidden = true;
   hint.className = 'ytdlp-channel-hint';
   hint.setAttribute('role', 'note');
   hint.innerHTML = `
@@ -1237,6 +1248,19 @@ export function updateTabDescriptions(settings) {
       audioDescEl.textContent = 'Extracts uncompressed studio-grade lossless audio as WAV (16-bit PCM).';
     } else if (audioFormat === 'flac') {
       audioDescEl.textContent = 'Extracts high-fidelity compressed lossless audio as FLAC.';
+    }
+  }
+
+  const videoName = videoFormat.toUpperCase();
+  const audioName = audioFormat.toUpperCase();
+  const instagramDescEl = document.getElementById('instagram-card-desc');
+  if (instagramDescEl) {
+    instagramDescEl.textContent = `Downloads Reels, Posts, and IGTV videos as ${videoName} or extracts audio as ${audioName}.`;
+  }
+  const instagramFormat = document.getElementById('instagram-format');
+  if (instagramFormat) {
+    for (const option of instagramFormat.options) {
+      option.textContent = option.value === 'audio' ? `Audio (${audioName})` : `Video (${videoName})`;
     }
   }
 }
@@ -1353,6 +1377,7 @@ export async function initSettingsUI() {
     if (document.getElementById('subs-lang')) {
       document.getElementById('subs-lang').value = state.currentSettings.defaultSubLang || 'en';
     }
+    updateQualityNote();
 
     // Check if onboarding is complete
     if (!state.currentSettings.onboardingComplete) {

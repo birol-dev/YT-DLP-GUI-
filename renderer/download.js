@@ -1,7 +1,10 @@
 import {
   cleanDestinationTitle,
+  describeCompletion,
   formatCompleteBadge,
+  formatErrorAdvice,
   formatErrorSummary,
+  isVideoInPlaylist,
   parseYtDlpProgressChunk,
   resolveCompleteCardTarget
 } from './download-helpers.js';
@@ -12,7 +15,7 @@ import {
   saveRecent,
   unbindRecentThumbnailActions
 } from './recents.js';
-import { playSuccessChime } from './settings.js';
+import { playSuccessChime, revealYtDlpChannelHints } from './settings.js';
 import { state } from './state.js';
 
 const SPINNER_ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="animate-spin-slow"><circle cx="12" cy="12" r="9" stroke-opacity="0.22"/><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>';
@@ -180,7 +183,7 @@ export function isLikelyPlaylistUrl(url) {
 // Returns true when the download was started, false when another download already holds the slot
 // (or starting failed). state.isDownloading is claimed before the first await so a second click/Enter
 // during the playlist probe cannot start a second download; every exit path below releases it.
-export async function beginMediaDownload({ url, type, quality, statusMsg }) {
+export async function beginMediaDownload({ url, type, quality, statusMsg, noPlaylist = false }) {
   if (state.isDownloading) return false;
   state.isDownloading = true;
   const gen = ++downloadGeneration;
@@ -196,7 +199,7 @@ export async function beginMediaDownload({ url, type, quality, statusMsg }) {
     let initialStatus = statusMsg;
     let detectedTitle = '';
 
-    if (isLikelyPlaylistUrl(url)) {
+    if (!noPlaylist && isLikelyPlaylistUrl(url)) {
       startDownloadIndicator('Checking playlist details...', {
         preserveProgressState: true,
         url,
@@ -244,9 +247,9 @@ export async function beginMediaDownload({ url, type, quality, statusMsg }) {
     });
 
     if (type === 'video') {
-      window.electronAPI.downloadVideo({ url, quality });
+      window.electronAPI.downloadVideo({ url, quality, noPlaylist });
     } else {
-      window.electronAPI.downloadAudio({ url });
+      window.electronAPI.downloadAudio({ url, noPlaylist });
     }
     return true;
   } catch (err) {
@@ -546,7 +549,7 @@ export function startDownloadIndicator(statusMsg, options = {}) {
   }
 }
 
-export function completeDownloadIndicator({ type, url, filePath, title, thumbnail, alreadyExisted } = {}) {
+export function completeDownloadIndicator({ type, url, filePath, title, thumbnail, alreadyExisted, listLength, failedCount } = {}) {
   cancelPendingProgressRaf();
   state.isDownloading = false;
 
@@ -574,7 +577,7 @@ export function completeDownloadIndicator({ type, url, filePath, title, thumbnai
     badge: formatCompleteBadge(targetKey, type, filePath, state.currentSettings),
     title: displayTitle,
     thumbnail: effectiveThumb,
-    phase: alreadyExisted ? 'Already downloaded — existing file kept' : 'Download complete!',
+    phase: describeCompletion({ alreadyExisted, listLength, failedCount }),
     size: '',
     speed: '',
     eta: '',
@@ -692,10 +695,12 @@ export function failDownloadIndicator(errorMessage) {
   const thumbWrap = document.getElementById('active-download-thumb-wrap');
   const iconEl = document.getElementById('active-download-icon');
   const substatusText = document.getElementById('progress-substatus-text');
+  const percentText = document.getElementById('progress-percent-text');
   const cancelBtn = document.getElementById('btn-cancel-download');
   const completeActions = document.getElementById('active-download-complete-actions');
   const dismissBtn = document.getElementById('btn-active-dismiss');
 
+  if (percentText) percentText.textContent = '';
   if (thumbWrap) {
     unbindRecentThumbnailActions(thumbWrap);
     thumbWrap.classList.remove('is-draggable');
@@ -707,8 +712,10 @@ export function failDownloadIndicator(errorMessage) {
   }
   if (iconEl) iconEl.innerHTML = ERROR_ICON_SVG;
   if (substatusText) {
-    substatusText.style.display = 'none';
-    substatusText.textContent = '';
+    const advice = formatErrorAdvice(errorMessage);
+    substatusText.textContent = advice;
+    substatusText.title = advice;
+    substatusText.style.display = advice ? 'block' : 'none';
   }
   if (cancelBtn) cancelBtn.style.display = 'none';
   if (completeActions) completeActions.style.display = 'none';
@@ -782,6 +789,22 @@ export function stopDownloadIndicator() {
   syncBrowserViewIfActive();
 }
 
+const linkInputs = {
+  video: document.getElementById('video-url'),
+  audio: document.getElementById('audio-url'),
+  subtitles: document.getElementById('subs-url'),
+  instagram: document.getElementById('instagram-url')
+};
+
+// The box is emptied when a download starts. After a failed or cancelled one the link goes back in, so it
+// can be tried again without hunting for it.
+function restoreDownloadLink({ type, url }) {
+  const input = linkInputs[type === 'ig-video' ? 'instagram' : type];
+  if (!input || !url || input.value.trim()) return;
+  input.value = url;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
 // Helper to validate and highlight empty URL inputs with user feedback
 export function validateUrlInput(inputEl, label = 'URL') {
   if (!inputEl) return '';
@@ -800,26 +823,65 @@ export function validateUrlInput(inputEl, label = 'URL') {
   return val;
 }
 
-// Active Download Cancel Button Handler
+// Cancels whatever the download card shows: a download, or a Divider import or cut
+export async function cancelActiveDownload() {
+  const info = state.activeDownloadInfo;
+  isUserCancelling = true;
+  appendLog('[Download Cancelled] Stopping active download...', 'log-warn');
+  try {
+    if (window.electronAPI && typeof window.electronAPI.cancelDownload === 'function') {
+      await window.electronAPI.cancelDownload();
+    }
+  } catch (err) {
+    console.error('Failed to cancel download:', err);
+  } finally {
+    isUserCancelling = false;
+    stopDownloadIndicator();
+    restoreDownloadLink(info);
+  }
+}
+
 const btnCancelDownload = document.getElementById('btn-cancel-download');
 if (btnCancelDownload) {
   btnCancelDownload.addEventListener('click', async () => {
     btnCancelDownload.disabled = true;
-    isUserCancelling = true;
-    appendLog('[Download Cancelled] Stopping active download...', 'log-warn');
-    try {
-      if (window.electronAPI && typeof window.electronAPI.cancelDownload === 'function') {
-        await window.electronAPI.cancelDownload();
-      }
-    } catch (err) {
-      console.error('Failed to cancel download:', err);
-    } finally {
-      isUserCancelling = false;
-      stopDownloadIndicator();
-      btnCancelDownload.disabled = false;
-    }
+    await cancelActiveDownload();
+    btnCancelDownload.disabled = false;
   });
 }
+
+// A link to a video inside a playlist can mean either. Ask, instead of downloading 200 videos by surprise.
+function setupPlaylistChoice(input, choice) {
+  if (!input || !choice) return () => false;
+  input.addEventListener('input', () => {
+    const ask = isVideoInPlaylist(input.value);
+    if (ask && choice.hidden) choice.querySelector('input[value="single"]').checked = true;
+    choice.hidden = !ask;
+  });
+  return () => isVideoInPlaylist(input.value) && choice.querySelector('input[value="single"]').checked;
+}
+const wantsOnlyThisVideo = setupPlaylistChoice(linkInputs.video, document.getElementById('video-playlist-choice'));
+const wantsOnlyThisAudio = setupPlaylistChoice(linkInputs.audio, document.getElementById('audio-playlist-choice'));
+
+function clearLinkInput(input) {
+  input.value = '';
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+// YouTube has H.264 up to 1080p only, so with MP4 the "Up to 4K" choice needs a word of explanation
+const videoQualitySelect = document.getElementById('video-quality');
+const videoQualityNote = document.getElementById('video-quality-note');
+export function updateQualityNote() {
+  if (!videoQualityNote || !videoQualitySelect) return;
+  const isMp4 = (state.currentSettings.videoFormat || 'mp4') === 'mp4';
+  videoQualityNote.hidden = !(isMp4 && Number(videoQualitySelect.value) > 1080);
+}
+videoQualitySelect?.addEventListener('change', updateQualityNote);
+document.getElementById('btn-video-use-mkv')?.addEventListener('click', () => {
+  const formatSelect = document.getElementById('settings-video-format');
+  formatSelect.value = 'mkv';
+  formatSelect.dispatchEvent(new Event('change', { bubbles: true })); // saves it like a change in Settings
+});
 
 // Download Video
 document.getElementById('btn-download-video').addEventListener('click', async () => {
@@ -829,7 +891,7 @@ document.getElementById('btn-download-video').addEventListener('click', async ()
     return;
   }
   const inputEl = document.getElementById('video-url');
-  const url = validateUrlInput(inputEl, 'YouTube video URL');
+  const url = validateUrlInput(inputEl, 'video URL');
   if (!url) return;
 
   const quality = document.getElementById('video-quality').value;
@@ -839,9 +901,10 @@ document.getElementById('btn-download-video').addEventListener('click', async ()
     url,
     type: 'video',
     quality,
+    noPlaylist: wantsOnlyThisVideo(),
     statusMsg: 'Downloading video...'
   });
-  if (started) inputEl.value = '';
+  if (started) clearLinkInput(inputEl);
 });
 
 // Download Audio
@@ -852,7 +915,7 @@ document.getElementById('btn-download-audio').addEventListener('click', async ()
     return;
   }
   const inputEl = document.getElementById('audio-url');
-  const url = validateUrlInput(inputEl, 'YouTube audio URL');
+  const url = validateUrlInput(inputEl, 'video URL');
   if (!url) return;
 
   hideDownloadCompleteCard('audio');
@@ -860,10 +923,21 @@ document.getElementById('btn-download-audio').addEventListener('click', async ()
   const started = await beginMediaDownload({
     url,
     type: 'audio',
+    noPlaylist: wantsOnlyThisAudio(),
     statusMsg: 'Extracting audio...'
   });
-  if (started) inputEl.value = '';
+  if (started) clearLinkInput(inputEl);
 });
+
+const subsFormatSelect = document.getElementById('subs-format');
+if (subsFormatSelect) {
+  try {
+    subsFormatSelect.value = localStorage.getItem('subs-format') === 'vtt' ? 'vtt' : 'srt';
+  } catch { /* storage unavailable */ }
+  subsFormatSelect.addEventListener('change', () => {
+    try { localStorage.setItem('subs-format', subsFormatSelect.value); } catch { /* storage unavailable */ }
+  });
+}
 
 // Download Subtitles
 document.getElementById('btn-download-subs').addEventListener('click', () => {
@@ -885,7 +959,7 @@ document.getElementById('btn-download-subs').addEventListener('click', () => {
     badge: `SUBTITLES • ${(lang || 'EN').toUpperCase()}`,
     title: url
   });
-  window.electronAPI.downloadSubtitles({ url, lang });
+  window.electronAPI.downloadSubtitles({ url, lang, format: subsFormatSelect?.value });
   inputEl.value = '';
 });
 
@@ -908,9 +982,25 @@ document.getElementById('btn-download-all-subs').addEventListener('click', () =>
     badge: 'SUBTITLES • ALL',
     title: url
   });
-  window.electronAPI.downloadSubtitles({ url, lang: 'all' });
+  window.electronAPI.downloadSubtitles({ url, lang: 'all', format: subsFormatSelect?.value });
   inputEl.value = '';
 });
+
+// Enter in a link box does what the button next to it does
+function submitOnEnter(input, button) {
+  input?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing) return;
+    e.preventDefault();
+    button?.click();
+  });
+}
+submitOnEnter(linkInputs.video, document.getElementById('btn-download-video'));
+submitOnEnter(linkInputs.audio, document.getElementById('btn-download-audio'));
+submitOnEnter(linkInputs.subtitles, document.getElementById('btn-download-subs'));
+submitOnEnter(linkInputs.instagram, document.getElementById('btn-download-instagram'));
+submitOnEnter(document.getElementById('clipper-url'), document.getElementById('btn-clipper-load'));
+submitOnEnter(document.getElementById('divider-url'), document.getElementById('btn-divider-load'));
+submitOnEnter(document.getElementById('musicfinder-url'), document.getElementById('btn-musicfinder-scan-url'));
 
 // Download Instagram
 const btnDownloadInstagram = document.getElementById('btn-download-instagram');
@@ -1076,7 +1166,7 @@ export async function copyTextToClipboard(text) {
   }
 }
 
-export function showDownloadCompleteCard({ type, url, filePath, title, thumbnail, alreadyExisted }) {
+export function showDownloadCompleteCard({ type, url, filePath, title, thumbnail, alreadyExisted, listLength = 0, failedCount = 0 }) {
   const activeTab = document.querySelector('.nav-btn.active')?.dataset.tab;
   const targetKey = resolveCompleteCardTarget(type, activeTab);
   if (!targetKey) return; // divider-import is shown inside the Divider tab
@@ -1112,8 +1202,12 @@ export function showDownloadCompleteCard({ type, url, filePath, title, thumbnail
   const heading = elements.card.querySelector('.download-complete-title');
   if (heading) {
     if (!heading.dataset.doneText) heading.dataset.doneText = heading.textContent;
-    heading.textContent = alreadyExisted ? 'Already Downloaded, Nothing New Saved' : heading.dataset.doneText;
-    heading.title = alreadyExisted ? 'A file with this name was already there, so nothing new was saved. Rename or delete it to download again.' : '';
+    heading.textContent = alreadyExisted
+      ? 'Already Downloaded, Nothing New Saved'
+      : (failedCount > 0 ? `${listLength - failedCount} of ${listLength} Saved` : heading.dataset.doneText);
+    heading.title = alreadyExisted
+      ? 'A file with this name was already there, so nothing new was saved. Rename or delete it to download again.'
+      : (failedCount > 0 ? 'The rest are private, deleted or blocked. The terminal output names them.' : '');
   }
 
   // Update Title and Path
@@ -1197,11 +1291,21 @@ export function showDownloadCompleteCard({ type, url, filePath, title, thumbnail
 // Terminal Output
 const terminal = document.getElementById('terminal-output');
 const MAX_TERMINAL_LINES = 500;
+const PROGRESS_LOG_RE = /^\[download\]\s+(?:[\d.]+%|[\d.]+\s*[KMG]?i?B at|Copied )/;
 let pendingTerminalScrollRaf = false;
+let progressLogLine = null;
 
 export function appendLog(message, className = '') {
   if (!terminal) return;
+  // A download sends twenty of these a second. They share one line, like in a real terminal; otherwise
+  // they push every warning and error out of the log.
+  const isProgress = PROGRESS_LOG_RE.test(message);
+  if (isProgress && progressLogLine && progressLogLine === terminal.lastElementChild) {
+    progressLogLine.textContent = message;
+    return;
+  }
   const div = document.createElement('div');
+  progressLogLine = isProgress ? div : null;
   div.textContent = message;
   if (className) div.classList.add(className);
   terminal.appendChild(div);
@@ -1224,9 +1328,10 @@ window.electronAPI.onDownloadStatus((status) => {
 });
 
 window.electronAPI.onDownloadProgress((progress) => {
-  const lines = progress.split('\r');
-  const text = lines[lines.length - 1].trim();
-  if (text) appendLog(text);
+  for (const line of String(progress).split(/\r\n|\n|\r/)) {
+    const text = line.trim();
+    if (text) appendLog(text, /^ERROR:/.test(text) ? 'log-error' : (/^WARNING:/.test(text) ? 'log-warn' : ''));
+  }
   parseDownloadProgressOutput(progress);
 });
 
@@ -1266,14 +1371,17 @@ window.electronAPI.onDownloadError((error) => {
   }
   appendLog(error, 'log-error');
 
-  const wasDivider = state.activeDownloadInfo.owner === 'divider';
+  const info = state.activeDownloadInfo;
+  const wasDivider = info.owner === 'divider';
   const currentTab = document.querySelector('.nav-btn.active')?.dataset.tab;
   const cancelled = isUserCancelling || /^Operation stopped:/i.test(String(error || ''));
 
+  restoreDownloadLink(info);
   if (cancelled) {
     stopDownloadIndicator();
     return;
   }
+  revealYtDlpChannelHints();
 
   if (wasDivider) {
     stopDownloadIndicator();
@@ -1290,7 +1398,7 @@ window.electronAPI.onDownloadError((error) => {
 window.electronAPI.onDownloadComplete((data) => {
   appendLog(data.alreadyExisted
     ? `[i] Already downloaded earlier, so nothing new was saved. Rename or delete the file to download it again: ${data.filePath}`
-    : `[✓] Download Complete: ${data.url} (${data.type})`, 'log-success');
+    : `[✓] ${describeCompletion(data)} ${data.url} (${data.type})`, 'log-success');
   saveRecent(data.url, data.type, data.filePath);
   if (state.currentSettings.soundEnabled) {
     playSuccessChime();

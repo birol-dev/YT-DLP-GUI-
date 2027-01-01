@@ -7,13 +7,24 @@ const https = require('https');
 const os = require('os');
 const crypto = require('crypto');
 const ctx = require('./ctx');
-const { createOutputTracker } = require('./ytdlp-output');
+const { createOutputTracker, createErrorCollector, describeYtDlpError } = require('./ytdlp-output');
 
 // ==========================================
 // Music Finder Tab Logic (Zero fluent-ffmpeg overhead)
 // ==========================================
 
 let isScanRunning = false;
+
+// Killing child processes is not enough to cancel a scan: between two of them it only waits for the
+// recognition service. The flag ends the loop, the controller ends the waiting.
+function createScan() {
+  return { cancelled: false, controller: new AbortController() };
+}
+let currentScan = null;
+
+function lookupSignal(scan) {
+  return AbortSignal.any([scan.controller.signal, AbortSignal.timeout(15000)]);
+}
 
 function secondsToHHMMSS(totalSeconds) {
   if (!Number.isFinite(totalSeconds) || totalSeconds < 0) return '00:00';
@@ -232,7 +243,7 @@ async function cleanupDirectory(dirPath) {
   }
 }
 
-async function performLocalFileRecognition(inputPath, win) {
+async function performLocalFileRecognition(inputPath, win, scan = createScan()) {
   const tempDir = path.join(app.getPath('temp'), `yt-music-finder-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`);
   try {
     if (!inputPath || typeof inputPath !== 'string' || !fs.existsSync(inputPath)) {
@@ -313,21 +324,21 @@ async function performLocalFileRecognition(inputPath, win) {
       try {
         sendTo(win, 'scan-status', `[${i + 1}/${slicePoints.length}] Slicing audio at ${secondsToHHMMSS(startTime)}...`);
         await extractAudioSlice(inputPath, startTime, sliceLen, slicePath);
-        if (fatalError) return;
+        if (fatalError || scan.cancelled) return;
 
         let track = null;
         if (service === 'acoustid') {
           sendTo(win, 'scan-status', `[${i + 1}/${slicePoints.length}] Fingerprinting clip locally...`);
           const fpData = await runFpcalc(slicePath);
-          if (fatalError) return;
+          if (fatalError || scan.cancelled) return;
 
           await waitAcoustidSlot();
-          if (fatalError) return;
+          if (fatalError || scan.cancelled) return;
 
           sendTo(win, 'scan-status', `[${i + 1}/${slicePoints.length}] Querying AcoustID database...`);
           const response = await fetch(
             buildAcoustidLookupUrl(acoustidKey, Math.round(duration), fpData.fingerprint),
-            { signal: AbortSignal.timeout(15000) }
+            { signal: lookupSignal(scan) }
           );
 
           let apiData = null;
@@ -359,6 +370,7 @@ async function performLocalFileRecognition(inputPath, win) {
           const signature = generateAcrcloudSignature('POST', '/v1/identify', accessKey, accessSecret, 'audio', timestamp);
 
           const fileBuffer = await fs.promises.readFile(slicePath);
+          if (scan.cancelled) return;
           const fileBlob = new Blob([fileBuffer], { type: 'audio/wav' });
           const formData = new FormData();
           formData.append('sample', fileBlob, 'slice.wav');
@@ -372,7 +384,7 @@ async function performLocalFileRecognition(inputPath, win) {
           const response = await fetch(`https://${host}/v1/identify`, {
             method: 'POST',
             body: formData,
-            signal: AbortSignal.timeout(15000)
+            signal: lookupSignal(scan)
           });
 
           if (!response.ok) {
@@ -400,6 +412,7 @@ async function performLocalFileRecognition(inputPath, win) {
           track
         };
       } catch (err) {
+        if (scan.cancelled) return;
         if (err && (err.fatal || /Scan cancelled/i.test(err.message))) {
           fatalError = err;
           throw err;
@@ -422,12 +435,13 @@ async function performLocalFileRecognition(inputPath, win) {
     }
 
     await Promise.all(Array.from({ length: concurrency }, async () => {
-      while (!fatalError && nextIndex < slicePoints.length) {
+      while (!fatalError && !scan.cancelled && nextIndex < slicePoints.length) {
         const idx = nextIndex++;
         await processSlice(idx);
       }
     }));
 
+    if (scan.cancelled) return; // the cancel request already told the window
     if (fatalError) throw fatalError;
 
     sendTo(win, 'scan-status', 'Aggregating results and cleaning up...');
@@ -453,6 +467,7 @@ async function performLocalFileRecognition(inputPath, win) {
     sendTo(win, 'scan-complete', filteredResults);
 
   } catch (err) {
+    if (scan.cancelled) return;
     console.error('Scan local file error:', err);
     sendTo(win, 'scan-error', err.message || 'An error occurred during file scanning.');
   } finally {
@@ -465,7 +480,8 @@ ipcMain.handle('select-audio-video-file', async (event) => {
   const result = await dialog.showOpenDialog(win, {
     properties: ['openFile'],
     filters: [
-      { name: 'Audio/Video Files', extensions: ['mp3', 'wav', 'm4a', 'flac', 'mp4', 'mkv', 'mov'] }
+      { name: 'Audio/Video Files', extensions: ['mp3', 'wav', 'm4a', 'flac', 'ogg', 'opus', 'aac', 'mp4', 'mkv', 'mov', 'webm', 'avi', 'm4v'] },
+      { name: 'All Files', extensions: ['*'] }
     ],
     title: 'Select Audio or Video File'
   });
@@ -482,8 +498,9 @@ ipcMain.on('scan-local-file', async (event, filePath) => {
     return;
   }
   isScanRunning = true;
+  currentScan = createScan();
   try {
-    await performLocalFileRecognition(filePath, win);
+    await performLocalFileRecognition(filePath, win, currentScan);
   } finally {
     isScanRunning = false;
   }
@@ -502,7 +519,9 @@ ipcMain.on('scan-youtube-url', async (event, url) => {
   }
 
   isScanRunning = true;
-  sendTo(win, 'scan-status', 'Downloading audio track from YouTube...');
+  const scan = createScan();
+  currentScan = scan;
+  sendTo(win, 'scan-status', 'Downloading the audio track...');
   sendTo(win, 'scan-progress', 2);
 
   const scanDir = path.join(app.getPath('temp'), `yt-music-finder-url-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`);
@@ -529,10 +548,16 @@ ipcMain.on('scan-youtube-url', async (event, url) => {
     const ytDlpPath = ctx.getYtDlpPath();
     const downloadStartedAt = Date.now();
 
-    const ytProcess = spawn(ytDlpPath, finalArgs, { windowsHide: true });
+    if (scan.cancelled) {
+      isScanRunning = false;
+      await cleanupDirectory(scanDir);
+      return;
+    }
+
+    const ytProcess = spawn(ytDlpPath, finalArgs, ctx.getYtDlpSpawnOptions());
     ctx.registerYtDlpProcess(ytProcess, { group: 'scan' });
     const output = createOutputTracker();
-    let stderrData = '';
+    const errors = createErrorCollector();
     let hasSentError = false;
     let lastProgress = 2;
 
@@ -541,11 +566,11 @@ ipcMain.on('scan-youtube-url', async (event, url) => {
       hasSentError = true;
       isScanRunning = false;
       cleanupDirectory(scanDir);
-      sendTo(win, 'scan-error', `Failed to start YouTube audio downloader: ${err.message}`);
+      sendTo(win, 'scan-error', `Failed to start yt-dlp: ${err.message}`);
     });
 
     ytProcess.stderr.on('data', (data) => {
-      stderrData = (stderrData + data.toString()).slice(-8192);
+      errors.push(data);
     });
 
     ytProcess.stdout.on('data', (data) => {
@@ -570,7 +595,7 @@ ipcMain.on('scan-youtube-url', async (event, url) => {
           const finalPath = ctx.resolveFinalDownloadPath(tracked.filePath, scanDir, downloadStartedAt);
           if (finalPath && fs.existsSync(finalPath)) {
             sendTo(win, 'scan-status', 'Audio download completed. Commencing recognition loop...');
-            await performLocalFileRecognition(finalPath, win);
+            await performLocalFileRecognition(finalPath, win, scan);
           } else {
             hasSentError = true;
             sendTo(win, 'scan-error', 'Failed to locate the downloaded audio file.');
@@ -580,11 +605,7 @@ ipcMain.on('scan-youtube-url', async (event, url) => {
           sendTo(win, 'scan-error', 'Audio download was cancelled.');
         } else {
           hasSentError = true;
-          const errMsg = stderrData.trim();
-          const lines = errMsg.split('\n').map(l => l.trim()).filter(Boolean);
-          const errorLines = lines.filter(l => l.toLowerCase().includes('error:'));
-          const cleanMsg = errorLines.length > 0 ? errorLines.join('\n') : (lines.slice(-2).join('\n') || `Exit code ${code}`);
-          sendTo(win, 'scan-error', `Audio download failed: ${cleanMsg}`);
+          sendTo(win, 'scan-error', `The audio could not be downloaded. ${describeYtDlpError(errors.end()) || `yt-dlp ended with code ${code}.`}`);
         }
       } finally {
         isScanRunning = false;
@@ -601,10 +622,16 @@ ipcMain.on('scan-youtube-url', async (event, url) => {
 if (ipcMain) {
   ipcMain.handle('cancel-scan', async (event) => {
     const win = BrowserWindow ? BrowserWindow.fromWebContents(event.sender) : null;
+    if (currentScan) {
+      currentScan.cancelled = true;
+      currentScan.controller.abort();
+    }
     await ctx.stopAllBlockingTasks(win, 'user cancelled music scan', {
       groups: ['scan'],
       alwaysNotify: ['scan']
     });
+    // Let it wind down first, so the next scan is not turned away as "already in progress".
+    for (let i = 0; i < 60 && isScanRunning; i++) await ctx.sleep(50);
     return { ok: true };
   });
 }

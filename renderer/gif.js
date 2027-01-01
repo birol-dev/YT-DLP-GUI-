@@ -1,3 +1,4 @@
+import { showNoteWhenUnplayable } from './player-note.js';
 import { formatBytes, hhmmssToSecondsWithMs, pointerToTime, secondsToHHMMSSWithMs, sliderPercents } from './time.js';
 
 // ==========================================
@@ -64,6 +65,18 @@ const gifResultPath = document.getElementById('gif-result-path');
 
 const gifErrorZone = document.getElementById('gif-error-zone');
 const gifErrorMsg = document.getElementById('gif-error-msg');
+
+const MAX_GIF_SECONDS = 60;
+
+const btnGifCancel = document.getElementById('btn-gif-cancel');
+if (btnGifCancel) {
+  btnGifCancel.addEventListener('click', async () => {
+    btnGifCancel.disabled = true;
+    try { await window.electronAPI.cancelGif(); } finally { btnGifCancel.disabled = false; }
+  });
+}
+
+showNoteWhenUnplayable(gifVideoPlayer, document.getElementById('gif-player-note'));
 
 // Set up Drag and Drop
 if (gifDropZone) {
@@ -140,10 +153,14 @@ export async function loadGifSource(filePath) {
     gifSourcePath = filePath;
     const meta = await window.electronAPI.probeLocalVideo(filePath);
     if (token !== gifLoadToken) return;
+    if (!(meta.duration > 0) || !meta.width) {
+      throw new Error('This file could not be read as a video. It may be damaged, or not a video at all.');
+    }
     
     gifDuration = meta.duration;
     gifStartVal = 0;
-    gifEndVal = meta.duration;
+    // A longer video starts with a range that can really be exported
+    gifEndVal = meta.duration > MAX_GIF_SECONDS ? 10 : meta.duration;
     
     if (gifVideoTitle) gifVideoTitle.textContent = meta.filename;
     if (gifVideoDurationBadge) gifVideoDurationBadge.textContent = secondsToHHMMSSWithMs(meta.duration);
@@ -152,7 +169,7 @@ export async function loadGifSource(filePath) {
     if (gifLabelTotal) gifLabelTotal.textContent = secondsToHHMMSSWithMs(meta.duration);
     if (gifLabelCurrent) gifLabelCurrent.textContent = secondsToHHMMSSWithMs(0);
     if (gifStartInput) gifStartInput.value = secondsToHHMMSSWithMs(0);
-    if (gifEndInput) gifEndInput.value = secondsToHHMMSSWithMs(meta.duration);
+    if (gifEndInput) gifEndInput.value = secondsToHHMMSSWithMs(gifEndVal);
     
     const fileUrl = await window.electronAPI.getFileUrl(filePath);
     if (token !== gifLoadToken) return;
@@ -451,10 +468,10 @@ if (btnGifConvert) {
     }
     
     const cropDuration = endSec - startSec;
-    if (cropDuration > 60) {
+    if (cropDuration > MAX_GIF_SECONDS) {
       if (gifErrorZone) {
         gifErrorZone.style.display = 'block';
-        if (gifErrorMsg) gifErrorMsg.textContent = `Selected clip is ${cropDuration.toFixed(1)}s long. Maximum GIF duration is 60 seconds.`;
+        if (gifErrorMsg) gifErrorMsg.textContent = `Selected clip is ${cropDuration.toFixed(1)}s long. Maximum GIF duration is ${MAX_GIF_SECONDS} seconds.`;
       }
       return;
     }
@@ -498,7 +515,7 @@ if (btnGifConvert) {
             window.electronAPI.openFolder(response.outputPath);
           };
         }
-      } else {
+      } else if (!(response && response.cancelled)) {
         const errorMsg = (response && response.error) ? response.error : 'Unknown error during conversion';
         if (gifErrorZone) {
           gifErrorZone.style.display = 'block';

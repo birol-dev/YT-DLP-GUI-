@@ -41,7 +41,7 @@ describe('Hardening Sweep (reliability + security)', () => {
 
   test('GIF conversion rejects invalid duration and null-safe IPC', () => {
     assert.match(gifCode, /End time must be greater than start time/);
-    assert.match(gifCode, /Invalid input path/);
+    assert.match(gifCode, /The video file is no longer there/);
     assert.match(gifCode, /safeSend|!win\.isDestroyed\(\)/);
   });
 

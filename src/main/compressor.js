@@ -14,7 +14,9 @@ const helpers = require('./compressor-helpers');
 const WORK_DIR = path.join(os.tmpdir(), 'yt-dlp-gui-compress');
 const PREVIEW_DIR = path.join(WORK_DIR, 'previews');
 const WATCH_VIDEO_EXTS = new Set(['.mp4', '.mkv', '.webm', '.mov', '.avi', '.m4v', '.flv', '.ts', '.wmv', '.mpg', '.mpeg', '.m2ts', '.mts', '.3gp', '.ogv', '.vob']);
-const CAPABILITIES_CACHE_VERSION = 2;
+const CAPABILITIES_CACHE_VERSION = 3;
+// A new graphics card or driver does not change FFmpeg, so look again once a week
+const CAPABILITIES_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 // ---------------------------------------------------------------------------------------------
 // Window messaging
@@ -106,9 +108,13 @@ function getCapabilitiesCachePath() {
   return '';
 }
 
-function getFfmpegBinarySignature() {
+async function getFfmpegBinarySignature() {
   const bin = ffmpegPath();
-  if (!bin || bin === 'ffmpeg') return { ffmpegPath: 'ffmpeg', mtimeMs: 0, size: 0 };
+  if (!bin || bin === 'ffmpeg') {
+    // An FFmpeg from PATH has no file to look at here; its version shows when it was replaced
+    const info = typeof ctx.getFfmpegVersionInfo === 'function' ? await ctx.getFfmpegVersionInfo().catch(() => null) : null;
+    return { ffmpegPath: 'ffmpeg', mtimeMs: 0, size: 0, version: (info && info.version) || '' };
+  }
   try {
     const st = fs.statSync(bin);
     return { ffmpegPath: bin, mtimeMs: st.mtimeMs, size: st.size };
@@ -123,11 +129,13 @@ async function readDiskCapabilitiesCache() {
   try {
     const raw = await fs.promises.readFile(cachePath, 'utf8');
     const parsed = JSON.parse(raw);
-    const sig = getFfmpegBinarySignature();
+    const sig = await getFfmpegBinarySignature();
     if (!parsed || parsed.version !== CAPABILITIES_CACHE_VERSION) return null;
+    if (!(Date.now() - parsed.savedAt < CAPABILITIES_MAX_AGE_MS)) return null;
     if (parsed.platform !== process.platform || parsed.arch !== process.arch) return null;
     if (parsed.ffmpegPath !== sig.ffmpegPath) return null;
     if (sig.mtimeMs && (parsed.mtimeMs !== sig.mtimeMs || parsed.size !== sig.size)) return null;
+    if (sig.version && parsed.data && parsed.data.ffmpegVersion !== sig.version) return null;
     if (!parsed.data || !parsed.data.codecs) return null;
     return parsed.data;
   } catch {
@@ -139,9 +147,10 @@ async function writeDiskCapabilitiesCache(caps) {
   const cachePath = getCapabilitiesCachePath();
   if (!cachePath || !caps) return;
   try {
-    const sig = getFfmpegBinarySignature();
+    const sig = await getFfmpegBinarySignature();
     const payload = {
       version: CAPABILITIES_CACHE_VERSION,
+      savedAt: Date.now(),
       platform: process.platform,
       arch: process.arch,
       ffmpegPath: sig.ffmpegPath,
@@ -180,7 +189,8 @@ function summarizeVersion(stdout, stderr) {
 }
 
 // A hardware encoder can be listed yet fail to open (no GPU, no driver). Only a real encode counts.
-function verifyEncoder(name) {
+// `findings` collects what else the tries show: a slow answer, or an NVIDIA driver that is too old.
+function verifyEncoder(name, findings) {
   return new Promise((resolve) => {
     let proc;
     const pixFmt = String(name || '').includes('_qsv') ? 'nv12' : 'yuv420p';
@@ -204,10 +214,17 @@ function verifyEncoder(name) {
     const timer = setTimeout(() => {
       if (typeof ctx.killProcessTree === 'function') ctx.killProcessTree(proc).catch(() => {});
       else try { proc.kill('SIGKILL'); } catch (e) {}
+      findings.timedOut = true;
       finish(false);
     }, 3500);
+    let stderr = '';
+    if (proc.stderr) proc.stderr.on('data', (data) => { stderr += data; });
     proc.on('error', () => finish(false));
-    proc.on('close', (code) => finish(code === 0));
+    proc.on('close', (code) => {
+      const needed = stderr.match(/minimum required Nvidia driver for nvenc is (\d+)/i);
+      if (needed) findings.nvidiaDriverNeeded = needed[1];
+      finish(code === 0);
+    });
   });
 }
 
@@ -223,9 +240,10 @@ async function detectCapabilities() {
 
   // Vendor-gated verification: probe h264_<vendor> sentinels first; only probe hevc/av1/vp9 for working vendors.
   const verified = new Map();
+  const findings = { timedOut: false, nvidiaDriverNeeded: '' };
   const h264Hw = helpers.ENCODER_CANDIDATES.h264.filter((n) => helpers.isHardwareEncoder(n) && encoderNames.has(n));
   await Promise.all(h264Hw.map(async (name) => {
-    verified.set(name, await verifyEncoder(name));
+    verified.set(name, await verifyEncoder(name, findings));
   }));
 
   const activeVendors = new Set();
@@ -243,7 +261,7 @@ async function detectCapabilities() {
     }
   }
   await Promise.all(remainingHw.map(async (name) => {
-    verified.set(name, await verifyEncoder(name));
+    verified.set(name, await verifyEncoder(name, findings));
   }));
 
   const hardwareCandidates = [...h264Hw, ...remainingHw];
@@ -275,6 +293,7 @@ async function detectCapabilities() {
   }
 
   return {
+    ...findings,
     ffmpegPath: ffmpegPath(),
     ffmpegVersion: summarizeVersion(encodersRes.stdout, encodersRes.stderr),
     codecs,
@@ -303,10 +322,11 @@ function getCapabilities({ refresh = false } = {}) {
           return diskCaps;
         }
       }
-      const caps = await detectCapabilities();
+      const { timedOut, ...caps } = await detectCapabilities();
       const found = caps && caps.codecs && Object.values(caps.codecs).some((list) => Array.isArray(list) && list.length > 0);
       capabilitiesCache = found ? caps : null;
-      if (found) writeDiskCapabilitiesCache(caps);
+      // A slow answer is no answer, and a driver can be updated any day: use those now, but look again next time
+      if (found && !timedOut && !caps.nvidiaDriverNeeded) writeDiskCapabilitiesCache(caps);
       return caps;
     })()
       .finally(() => {
@@ -840,7 +860,7 @@ async function encodeJob(job) {
     }
   }
   if (state.options.mode === 'size' && state.targetBytes > 0 && fileSizeOrZero(partial) > state.targetBytes) {
-    job.warnings = (job.warnings || []).concat(`The result is ${(fileSizeOrZero(partial) / 1000000).toFixed(1)} MB, above the target. Try a lower resolution.`);
+    job.warnings = (job.warnings || []).concat('The result is above the target size. Try a lower resolution.');
   }
 }
 
@@ -876,6 +896,18 @@ function finalizeJob(job) {
   state.outputDeleted = false;
 }
 
+/**
+ * The CPU encoder to use after the graphics card failed, or null when there is nothing to fall back to.
+ * Graphics cards refuse some videos they are listed for: NVENC cannot do H.264 above 4096 pixels or tiny
+ * sizes. An encoder the user picked by hand is never swapped.
+ */
+function cpuFallbackFor(err, { options, encoder }, capabilities = capabilitiesCache) {
+  if ((err && err.cancelled) || !helpers.isHardwareEncoder(encoder) || options.encoder !== 'auto') return null;
+  const available = (capabilities && capabilities.codecs && capabilities.codecs[options.codec]) || [];
+  const software = available.find((e) => e && !e.hardware);
+  return software ? software.name : null;
+}
+
 async function runJob(job) {
   const state = jobState.get(job.id);
   runningJobId = job.id;
@@ -889,7 +921,22 @@ async function runJob(job) {
   try {
     await prepareJob(job);
     if (state.cancelRequested) throw cancelledError();
-    await encodeJob(job);
+    try {
+      await encodeJob(job);
+    } catch (err) {
+      const cpuEncoder = state.cancelRequested ? null : cpuFallbackFor(err, state.resolved);
+      if (!cpuEncoder) throw err;
+      log(`[compress] ${job.filename}: ${job.encoder} failed, trying again with ${cpuEncoder}.`);
+      cleanupArtifacts(state);
+      state.rawOptions = { ...state.rawOptions, encoder: cpuEncoder };
+      job.attempt = 1;
+      job.percent = 0;
+      await prepareJob(job);
+      job.warnings = (job.warnings || []).concat('The graphics card could not encode this video, so the processor did it.');
+      emitQueue(true);
+      if (state.cancelRequested) throw cancelledError();
+      await encodeJob(job);
+    }
     finalizeJob(job);
     job.status = 'done';
     job.finishedAt = Date.now();
@@ -1298,6 +1345,10 @@ async function runPreview(payload) {
   } catch (err) {
     // A half-written sample is useless: drop it so the temp folder only holds finished previews.
     removePreviewFile(previewPath);
+    const cpuEncoder = cpuFallbackFor(err, resolved);
+    if (cpuEncoder && previewState.current === token) {
+      return await runPreview({ ...payload, options: { ...options, encoder: cpuEncoder } });
+    }
     log(`[compress] Preview failed for ${path.basename(inputPath)}: ${(err && err.message) || err}`);
     throw err;
   } finally {
@@ -1723,6 +1774,7 @@ if (app && typeof app.on === 'function') {
 }
 
 module.exports = {
+  cpuFallbackFor,
   enqueue,
   runPreview,
   getCapabilities,

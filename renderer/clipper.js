@@ -1,4 +1,5 @@
 import { appendLog, hideDownloadCompleteCard, startDownloadIndicator, validateUrlInput } from './download.js';
+import { revealYtDlpChannelHints } from './settings.js';
 import { state } from './state.js';
 import { hhmmssToSeconds, pointerToTime, secondsToHHMMSS, sliderPercents } from './time.js';
 
@@ -17,6 +18,8 @@ const clipperUrlInput = document.getElementById('clipper-url');
 const clipperLoadBtn = document.getElementById('btn-clipper-load');
 const clipperLoading = document.getElementById('clipper-loading');
 const clipperWorkspace = document.getElementById('clipper-workspace');
+const clipperError = document.getElementById('clipper-error');
+const clipperErrorText = document.getElementById('clipper-error-text');
 const clipperThumbnail = document.getElementById('clipper-video-thumbnail');
 const clipperTitle = document.getElementById('clipper-video-title');
 const clipperDurationBadge = document.getElementById('clipper-video-duration-badge');
@@ -170,11 +173,21 @@ function setClipperDuration(seconds) {
   updateClipperSliderUI();
 }
 
+function showClipperError(message) {
+  if (clipperErrorText) clipperErrorText.textContent = message;
+  if (clipperError) clipperError.style.display = message ? 'flex' : 'none';
+  if (message) {
+    appendLog(`[CLIPPER] ${message}`, 'log-error');
+    revealYtDlpChannelHints();
+  }
+}
+
 // Load Video Info Handler
 if (clipperLoadBtn) {
   clipperLoadBtn.addEventListener('click', async () => {
-    const url = validateUrlInput(clipperUrlInput, 'YouTube video URL');
+    const url = validateUrlInput(clipperUrlInput, 'video URL');
     if (!url) return;
+    showClipperError('');
 
     const token = ++clipperLoadToken;
     hideDownloadCompleteCard('clipper');
@@ -228,15 +241,13 @@ if (clipperLoadBtn) {
         clipperWorkspace.style.display = 'flex';
         updateClipperSliderUI();
       } else {
-        appendLog(`[CLIPPER] Failed to retrieve video details: ${res.error}`, 'log-error');
-        clipperPlayer.style.display = 'none';
-        clipperPlayerError.style.display = 'flex';
+        showClipperError(res.error);
       }
     } catch (err) {
       if (token !== clipperLoadToken) return;
       clipperLoading.style.display = 'none';
       clipperLoadBtn.disabled = false;
-      appendLog(`[CLIPPER] Error loading video: ${err.message}`, 'log-error');
+      showClipperError(`The video could not be loaded: ${err.message}`);
     }
   });
 }

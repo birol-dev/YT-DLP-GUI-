@@ -1,4 +1,5 @@
-import { startDownloadIndicator, stopDownloadIndicator } from './download.js';
+import { cancelActiveDownload, startDownloadIndicator, stopDownloadIndicator, validateUrlInput } from './download.js';
+import { showNoteWhenUnplayable } from './player-note.js';
 import { playSuccessChime } from './settings.js';
 import { state } from './state.js';
 import { escapeHtml } from './html.js';
@@ -126,7 +127,7 @@ if (btnDividerBrowse) {
 // YouTube Load Button click
 if (btnDividerLoad) {
   btnDividerLoad.addEventListener('click', () => {
-    const url = dividerUrlInput.value.trim();
+    const url = validateUrlInput(dividerUrlInput, 'video URL');
     if (!url) return;
     
     if (state.isDownloading) {
@@ -136,7 +137,7 @@ if (btnDividerLoad) {
     
     const quality = dividerQualitySelect.value;
     isDividerImporting = true;
-    startDownloadIndicator('Downloading YouTube video source...', {
+    startDownloadIndicator('Downloading the source video...', {
       owner: 'divider',
       type: 'divider-import',
       url,
@@ -146,6 +147,23 @@ if (btnDividerLoad) {
     window.electronAPI.dividerImportUrl({ url, quality });
   });
 }
+
+// Progress and results are shown below the player, which can be outside a small window
+function revealDividerStatus() {
+  document.getElementById('divider-inline-status-container')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+// The download card with its Cancel button is hidden on this tab, so the progress box has its own
+const btnDividerCancel = document.getElementById('btn-divider-cancel');
+if (btnDividerCancel) {
+  btnDividerCancel.addEventListener('click', async () => {
+    btnDividerCancel.disabled = true;
+    await cancelActiveDownload();
+    btnDividerCancel.disabled = false;
+  });
+}
+
+showNoteWhenUnplayable(dividerVideoPlayer, document.getElementById('divider-player-note'));
 
 // Reset workspace
 if (btnDividerReset) {
@@ -208,6 +226,9 @@ export async function loadDividerSource(filePath) {
     dividerSourcePath = filePath;
     const meta = await window.electronAPI.probeLocalVideo(filePath);
     if (token !== dividerLoadToken) return false;
+    if (!(meta.duration > 0) || !meta.width) {
+      throw new Error('This file could not be read as a video. It may be damaged, or not a video at all.');
+    }
     
     dividerDuration = meta.duration;
     dividerStartVal = 0;
@@ -667,6 +688,7 @@ if (btnDivideVideo) {
       title: (dividerVideoTitle && dividerVideoTitle.textContent ? dividerVideoTitle.textContent.trim() : '') || 'Video'
     });
     
+    revealDividerStatus();
     window.electronAPI.divideVideo({
       inputPath: dividerSourcePath,
       mode: dividerMode,
@@ -703,7 +725,7 @@ window.electronAPI.onDividerImportComplete(async (data) => {
       <div style="display: flex; align-items: flex-start; gap: 8px;">
         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="margin-top: 2px;"><polyline points="20 6 9 17 4 12"/></svg>
         <div>
-          <div style="font-weight: 600;">YouTube Video Imported Successfully</div>
+          <div style="font-weight: 600;">Video Imported Successfully</div>
           <div style="font-size: 0.75rem; opacity: 0.9; margin-top: 2px;">Details and range controls are ready below.</div>
         </div>
       </div>
@@ -764,11 +786,12 @@ window.electronAPI.onDivideComplete((data) => {
         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="margin-top: 2px;"><polyline points="20 6 9 17 4 12"/></svg>
         <div>
           <div style="font-weight: 600;">Video Divided Successfully! (${countLabel})</div>
-          <div style="font-size: 0.75rem; opacity: 0.9; margin-top: 2px;">Outputs saved in the output directory. Click "Open Output" in Step 2 to view.</div>
+          <div style="font-size: 0.75rem; opacity: 0.9; margin-top: 2px;">Saved to ${escapeHtml(data.outputDir)}</div>
         </div>
       </div>
     `;
   }
+  revealDividerStatus();
 });
 
 // An import that fails or is cancelled is reported on 'download-error' (handled in download.js);
@@ -785,6 +808,9 @@ window.electronAPI.onDivideError((error) => {
   isDividing = false;
   isDividerImporting = false;
   stopDownloadIndicator();
+
+  const cancelled = /user cancelled|^Division cancelled/i.test(String(error || ''));
+  if (cancelled) error = 'Nothing was saved from this run.';
   
   // Show clean inline error status
   const inlineStatus = document.getElementById('divider-inline-status-container');
@@ -797,11 +823,12 @@ window.electronAPI.onDivideError((error) => {
       <div style="display: flex; align-items: flex-start; gap: 8px;">
         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="margin-top: 2px;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
         <div>
-          <div style="font-weight: 600;">Division Failed</div>
+          <div style="font-weight: 600;">${cancelled ? 'Cancelled' : 'Division Failed'}</div>
           <div style="font-size: 0.75rem; opacity: 0.9; margin-top: 2px;">${escapeHtml(error)}</div>
         </div>
       </div>
     `;
   }
+  revealDividerStatus();
 });
 
