@@ -95,7 +95,7 @@ Accent themes exist only in the app. The website has no theme picker.
 | Video black | `#000` / `#0c0c0c` | Players, browser placeholder |
 | White | `#fff` | Slider thumbs, switch knobs |
 
-Alert surfaces (cookies / channel hints):
+Alert surfaces (cookies / channel hints; the hint about switching yt-dlp builds stays hidden until a download has failed):
 - Success: bg `hsl(142 76% 36% / 0.12)`, border `/0.35`, text `hsl(142 70% 72%)`
 - Warning: bg `hsl(38 92% 50% / 0.12)`, border `/0.35`, text `hsl(38 92% 72%)`
 - Error: bg `hsl(0 84% 60% / 0.12)`, border `/0.35`, text `hsl(0 84% 75%)`
@@ -210,7 +210,7 @@ Signature easing: **`cubic-bezier(0.16, 1, 0.3, 1)`** (expo-out) for modals, rev
 │ gap 0.25rem between btns │ │ tab-content (scrollable)                 │ │
 │                          │ │ progress bar (optional)                  │ │
 │                          │ │ status terminal (default 160px, resize)  │ │
-│                          │ └──────────────────────────────────────────┘ │
+│ footer: app version      │ └──────────────────────────────────────────┘ │
 └──────────────────────────┴──────────────────────────────────────────────┘
 ```
 
@@ -223,7 +223,7 @@ Signature easing: **`cubic-bezier(0.16, 1, 0.3, 1)`** (expo-out) for modals, rev
 
 **Logo row:** flex, align center, gap `0.75rem`, padding `1.5rem 1.25rem`, weight 600, size 1rem. Lucide YouTube 24×24.
 
-**12 nav buttons** (order matters):
+**13 nav buttons** (order matters):
 
 1. Video (play-in-rect icon)
 2. Audio (music note + discs)
@@ -233,10 +233,11 @@ Signature easing: **`cubic-bezier(0.16, 1, 0.3, 1)`** (expo-out) for modals, rev
 6. Twitch VODs (Twitch glitch speech-bubble)
 7. Video Divider (scissors)
 8. Video to GIF (image)
-9. Music Finder (headphones)
-10. Browser (globe)
-11. Recents (clock)
-12. Settings (gear)
+9. Compress (arrows pointing inwards)
+10. Music Finder (headphones)
+11. Browser (globe)
+12. Recents (clock)
+13. Settings (gear)
 
 **`.nav-btn`:**
 - Transparent bg, no border, muted-foreground text
@@ -245,6 +246,8 @@ Signature easing: **`cubic-bezier(0.16, 1, 0.3, 1)`** (expo-out) for modals, rev
 - SVG: 18×18, opacity `0.7`
 - Hover: accent bg + accent-foreground
 - Active: secondary bg + foreground; SVG opacity `1`
+
+**`.sidebar-footer`:** pinned to the bottom, padding `0.75rem 1.5rem 1rem`. Shows the app version (0.75rem muted). When a newer version is out, a small primary pill button “Get 1.14.0” sits next to it and opens the download page.
 
 ## A3. Content area & tabs
 
@@ -273,6 +276,8 @@ The markup ships “Welcome back!” / “What are we downloading today?” as p
 - Hover: `translateY(-2px)`, border primary/0.4, deeper shadow
 - Icon circle 42×42, muted/40 bg, radius 50%; hover → primary color + scale 1.08
 - Temp 1.5rem/700; location + time rows with small muted icons
+
+**Windows lower than 820px** get a smaller greeting (1.5rem title, 0.875rem subtitle) and a flatter weather card without the time row, so that “Start Download” stays in view.
 
 ## A5. Card primitive (Shadcn structure)
 
@@ -303,7 +308,7 @@ The markup ships “Welcome back!” / “What are we downloading today?” as p
 
 **`.btn.primary`:** primary bg + primary-foreground, no border; hover primary/0.9
 
-**Secondary pattern** (often inline, not a class): secondary bg, secondary-foreground, `1px solid border`
+**Secondary pattern** (`.btn.secondary`; older markup repeats it inline): secondary bg, secondary-foreground, `1px solid border`
 
 **Destructive reset:** bg `destructive/0.15`, text `#ef4444`, border `destructive/0.3`
 
@@ -343,10 +348,10 @@ The markup ships “Welcome back!” / “What are we downloading today?” as p
 ## A11. Tab content patterns (functional UI)
 
 ### Video / Audio / Instagram
-Single card: URL input (+ “Max Quality” select on Video, “Format” select on Instagram) + full-width primary “Start Download”. Container / audio format come from Settings. Greeting + weather above.
+Single card: URL input (+ “Max Quality” select on Video, “Format” select on Instagram) + full-width primary “Start Download”. Container / audio format come from Settings. Greeting + weather above. Under the URL box, `.playlist-choice` appears when the link names a video and its playlist: “Only this video” (default) or “Whole playlist”. Under Max Quality, `.field-note` says when MP4 stops at 1080p and offers MKV.
 
 ### Subtitles
-Card with URL, language select, and two buttons side by side: primary “Download Selected” + secondary “Download All”.
+Card with URL, language and file format selects (SRT or VTT), and two buttons side by side: primary “Start Download” + secondary “Download All Languages”.
 
 ### Video Clipper
 - Black 16:9 player, max-height ~280px
@@ -372,7 +377,7 @@ Card with URL, language select, and two buttons side by side: primary “Downloa
 - Spatial checkboxes: card-like; checked = primary border + primary/5
 
 ### GIF / Music Finder
-Similar card + drop-zone patterns; Music Finder has slider controls and result list rows.
+Similar card + drop-zone patterns; Music Finder has slider controls and result list rows. Their progress boxes, and the Divider’s, carry a Cancel button (`.btn-stop`). When the player cannot show a format, `.player-note` covers it and says that the export still works.
 
 ### Browser + sniffer
 - Toolbar: card bg, top radius only, shadow; address input secondary/50 → bg on focus
@@ -386,6 +391,7 @@ Similar card + drop-zone patterns; Music Finder has slider controls and result l
 - Theme picker: flex-wrap chips (`.theme-option`) with 8px color dots
 - Active theme option: secondary bg + ring border + ring shadow
 - Grid of path inputs with browse buttons; switches for behaviors
+- App version row (`.app-version-row`) above the yt-dlp and FFmpeg versions, with “Open Download Page” when a newer version is out
 - Reset / destructive actions at bottom
 
 ## A12. Modals (dependency, onboarding, media preview)
@@ -600,7 +606,7 @@ Website states (pills, nav links, chapters, bento cards, FAQ) are listed with th
 2. Load Inter (400–700) and set global body/reset rules.
 3. Build **app shell**: 240px sidebar + padded content + resizable terminal dock.
 4. Implement primitives: card, btn primary, inputs/selects, switch, progress, theme chips.
-5. Build greeting + weather header; wire tab panes for all 12 nav items.
+5. Build greeting + weather header; wire tab panes for all 13 nav items.
 6. Layer specialty UIs: clipper and Twitch range timelines, divider drop zone + 4 modes, browser sniffer, modals.
 7. Verify theme swapping only changes primary/ring/primary-foreground everywhere.
 8. Build the **website** from Part B: tones and tokens → floating header → hero with demo video and chapters → statement → features bento + tools → reasons + steps → FAQ → final CTA → footer.
@@ -612,7 +618,7 @@ Website states (pills, nav links, chapters, bento cards, FAQ) are listed with th
 
 Authoritative implementation files (prefer reading these if available):
 
-- `styles.css` — Electron tokens + components (~2700 lines)
+- `styles.css` — Electron tokens + components (~3100 lines); `styles/compress.css` and `styles/compress-queue.css` for the Compress tab
 - `index.html` — Electron markup (many secondary buttons use inline styles)
 - `website/styles.css` — Website tokens, tones and components (~1250 lines)
 - `website/index.html` — Section copy, structure and JSON-LD

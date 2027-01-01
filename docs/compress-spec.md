@@ -187,12 +187,17 @@ audio `{ mode:'encode', codec:'aac', bitrateKbps:128, channels:'source', normali
   NVENC `-rc vbr -cq <x264 value> -b:v 0`; QSV `-global_quality <x264 value>`;
   AMF `-rc cqp -qp_i v -qp_p v`; VideoToolbox `-q:v round(30 + q*0.5)`.
 - Speed→preset: x264/x265 veryfast/medium/slow; NVENC p2/p5/p7 (+`-tune hq`); QSV veryfast/medium/slow;
-  AMF speed/balanced/quality; libaom `-cpu-used 8/6/4 -row-mt 1`; svtav1 `-preset 10/8/6`;
+  AMF speed/balanced/quality; libaom `-cpu-used 8/6/4 -row-mt 1`, from 720p with `-tiles 2x2`; svtav1 `-preset 10/8/6`;
   vp9 `-deadline good -cpu-used 5/3/1 -row-mt 1`.
+- The FFmpeg that the app installs on Windows has no SVT-AV1, so AV1 on the processor is libaom there. It takes two to three
+  times as long and makes smaller files.
 - Size mode, software: two passes (`-pass 1 -passlogfile <tmp> -an -f null NUL|/dev/null`, then pass 2).
   libaom: two-pass too; svtav1: one pass `-b:v` (no 2-pass support in ffmpeg) treated like GPU.
   GPU: `-b:v V -maxrate 1.5V -bufsize 2V`, one pass. If `outputBytes > targetBytes`, retry with
   `V * (targetBytes/outputBytes) * 0.95`, at most twice (two-pass encoders rerun pass 2 only).
+- CPU fallback (`cpuFallbackFor`): a graphics card can refuse a video it is listed for (NVENC: H.264 above 4096 px, tiny
+  sizes). With encoder `auto` the job or preview then starts again with the first software encoder of that codec, and the
+  job gets a warning. An encoder picked by hand is never swapped.
 - Filter chain order: deinterlace → crop → scale → fps → rotate/flip → denoise → subtitles burn → setpts.
   Scale: `scale=-2:min(ih\,H)` for landscape, `scale=min(iw\,H):-2` for portrait (never upscale, even sizes).
   `computeOutputSize` must mirror this chain: estimate, summary and bitrate math all depend on it. Rotation via transpose. Pixel format
@@ -211,7 +216,7 @@ All exposed in `preload.js` (lead adds them up front). `invoke` = request/respon
 
 | preload method | channel | kind | payload → result |
 |---|---|---|---|
-| `compressGetCapabilities()` | `compress-get-capabilities` | invoke | → `Capabilities` (cached after first call; `{refresh:true}` re-tests) |
+| `compressGetCapabilities()` | `compress-get-capabilities` | invoke | → `Capabilities` (cached after first call and for a week in `compress-capabilities.json`, unless FFmpeg changed or a test timed out; `{refresh:true}` re-tests) |
 | `compressProbe(filePath)` | `compress-probe` | invoke | → `ProbeInfo` |
 | `compressDetectCrop(filePath)` | `compress-detect-crop` | invoke | → `{ top, bottom, left, right, width, height }` |
 | `compressEstimate({ probe, options })` | `compress-estimate` | invoke | → `Estimate` |
@@ -243,6 +248,7 @@ Capabilities = {
   codecs: { h264: Enc[], hevc: Enc[], av1: Enc[], vp9: Enc[] },   // verified only; software first, then GPU
   autoEncoder: { h264, hevc, av1, vp9 },                          // name or null if codec unavailable
   gpu: { nvenc: bool, qsv: bool, amf: bool, videotoolbox: bool },
+  nvidiaDriverNeeded: '' | '610',                                // the NVIDIA driver is too old for this FFmpeg
   features: { subtitlesBurn: bool /* libass */, loudnorm: bool, opus: bool /* libopus */, mp3: bool /* libmp3lame */ }
 }
 Enc = { name: 'h264_nvenc', label: 'NVIDIA NVENC', hardware: true, twoPass: false }

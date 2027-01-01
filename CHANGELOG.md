@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **In-app browser**: stop adding cross-origin (`Access-Control-*`) headers to every response. They let any page in the Browser tab read the replies of other sites the user is signed in to. Headers that forbid framing are now only removed for the players of known video hosts.
+- Update Electron from 41, which stopped getting security fixes in August 2026, to 45.
+
+### Added
+- **New version notice**: the check for yt-dlp and FFmpeg updates also looks for a newer version of the app. The sidebar shows the running version and, when there is a newer one, a button to the download page. Nothing is installed without you.
+- **Playlist question**: a link that names both a video and its playlist asks which one to download, with "Only this video" picked. It used to download the whole playlist without asking.
+- **SRT subtitles**: choose SRT (the default, for Premiere Pro and DaVinci Resolve) or VTT in the Subtitles tab. Every file used to be saved as VTT.
+- **Cancel** buttons for Video Divider, Video to GIF and Music Finder.
+- YouTube videos opened in the Browser tab appear in the detected-media list and can be downloaded from there.
+- Compress, its preview and the Divider continue on the processor when the graphics card cannot encode a video, such as H.264 above 4096 pixels or very small sizes.
+- A **Try Again** button, with the reason next to it, when setting up yt-dlp and FFmpeg fails. A note when MP4 stops at 1080p (with a button that switches to MKV for 4K), and a note when the Divider or GIF player cannot show a format.
+
+### Changed
+- **FFmpeg 9.1**: Windows gets FFmpeg from the gyan.dev builds, which follow every release. The source until now, ffbinaries, stopped at 6.1 in 2023, so FFmpeg never got a real update. The download is 119 MB instead of 55 MB. AV1 on a PC whose graphics card cannot encode it takes two to three times as long and makes smaller files, because these builds have no SVT-AV1.
+- PCs with an NVIDIA driver older than 610 get FFmpeg 8.1.1, the last version that can encode on them. NVIDIA has no newer driver for GTX 900 and GTX 10 cards. Compress says so when a driver is too old for GPU encoding.
+- Error messages say what happened and what to do next instead of "failed with code 1", and the link goes back into its box after a failure or a cancel.
+- yt-dlp always has a JavaScript runtime for YouTube: the app runs itself as Node.js for it, so an installed Node.js is no longer needed to get every format.
+- The hint about switching yt-dlp builds appears after a download has failed, not before the first one.
+- Enter starts the download in every link box. Recents shows file names and links to the source site.
+- The window opens at 1060x800 instead of 950x700, and low windows get a smaller greeting, so **Start Download** is visible without scrolling.
+- New installs show Fahrenheit only in countries that use it.
+- Name the controls that screen readers could not announce (time fields, Divider modes, address bar, preview close button).
+
+### Fixed
+- **Downloads**
+  - Vertical videos get the quality that was picked. A Short at "1080p" used to be saved at 480x854.
+  - A playlist with private or deleted videos finishes and says how many are missing, instead of ending in an error.
+  - Very long titles, deep folders and a `%` in a folder name no longer make a download fail.
+  - A save folder on a drive that is not connected gives an error instead of a download that never ends.
+  - Audio downloads work on sites that only offer picture and sound in one file.
+  - Downloading every subtitle language saves the uploaded ones and leaves out machine translations. YouTube used to stop it after a few files with "Too Many Requests".
+- **In-app browser**: YouTube and other sites load and play again (the added headers blocked requests that the sites allowed). Words typed in the address bar are searched, a page that cannot be loaded says so, and video stops when you leave the tab.
+- **Previews** of Twitch VODs and detected media play again instead of failing with `ERR_BLOCKED_BY_CLIENT`.
+- **Video to GIF**: the GIF is as long as the selection. Ten seconds used to become 85.
+- **Updates**
+  - "Everything is up to date" is only said when everything was really checked, together with the installed versions.
+  - Installing one tool no longer deletes another tool's unfinished download, and a channel picked during an update is the one that stays.
+  - FFmpeg builds named after a date no longer count as newer than a release.
+- **Setup**: the welcome and setup dialogs scroll in low windows. On a small laptop screen the last button was out of reach, so a new user could not get past them.
+- **Music Finder**: stopping a scan also stops its running lookups, and a new scan can start right away. The privacy note names what the chosen service really gets.
+- **Compress**: the queue shows a file with the same size as File details and Windows Explorer. It used to say 85.0 MB for an 81.1 MB file.
+- **Video Divider and Video to GIF** turn away files that are not videos and say so when a picked file was moved away. Recents says when a file was moved or deleted.
+- Website: correct what the safety answer says about the weather card, and complete the list of outside services on the privacy page.
+
+### Removed
+- Remove the unused `fluent-ffmpeg` package, and leave everything out of the installer that the app does not need at run time.
+
+### Internal
+- Add `test/reliability-sweep.test.js`, which runs the download, subtitle, scan, GIF and browser handlers against stand-ins for yt-dlp and FFmpeg.
+
 ## [1.13.0] - 2026-12-24
 
 ### Performance
