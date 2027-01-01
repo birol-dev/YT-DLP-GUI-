@@ -1,8 +1,8 @@
 # Pricing: YT-DLP GUI
 
 - HTML page: https://ytdlpgui.birol.tech/pricing.html
-- Last updated: 2026-12-24
-- Current version: 1.13.0
+- Last updated: 2027-01-01
+- Current version: 1.14.0
 
 ## Summary
 

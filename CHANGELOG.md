@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.14.0] - 2027-01-01
+
 ### Security
 - **In-app browser**: stop adding cross-origin (`Access-Control-*`) headers to every response. They let any page in the Browser tab read the replies of other sites the user is signed in to. Headers that forbid framing are now only removed for the players of known video hosts.
 - Update Electron from 41, which stopped getting security fixes in August 2026, to 45.
